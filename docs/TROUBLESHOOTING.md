@@ -128,3 +128,17 @@ codex exec --sandbox workspace-write resume --json <THREAD_ID> -
 ```
 
 The fix is included in `src/codex.js` and covered by an automated regression test. Re-run the one-line installer above to update an existing installation and restart its background service.
+
+## Lark user reads work until the access token expires
+
+On macOS, `LARKSUITE_CLI_CONFIG_DIR` moves the CLI configuration, caches and locks, but the encrypted credentials remain under `~/Library/Application Support/lark-cli`. A valid-token read can succeed while refresh later fails with `keychain Set failed` and `refresh-storage-probe ... operation not permitted`.
+
+For a trusted owner workspace that needs this credential store, set the following in the bridge `.env`, replacing `YOUR_USER` with the actual macOS account:
+
+```dotenv
+CODEX_OWNER_WRITABLE_DIRS=["/Users/YOUR_USER/Library/Application Support/lark-cli"]
+```
+
+Restart the bridge after changing this value. The setting is an opt-in JSON array of absolute paths. The bridge passes each directory as `codex exec --add-dir` for owner calls, including resumed calls; guest calls receive no extra write roots and remain `read-only`. Do not grant the entire home or Library directory. The directory grant also covers other encrypted credentials stored in that same directory; it does not select or change their CLI profiles. Keep the bridge on its dedicated Lark profile.
+
+Verification must exercise real expired-token refresh: record `auth status` without `--verify`, confirm `needs_refresh`, run a user API query inside the owner sandbox, and then confirm that the token expiry advanced and the query succeeded. Checking only valid-token reads or writing a probe in the configuration directory does not validate this path. Never edit, expose or restore old refresh tokens just to simulate expiration.

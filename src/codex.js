@@ -3,10 +3,28 @@ import spawn from 'cross-spawn';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadSessions, saveSessions } from './store.js';
+import { readCodexContext } from './codex-context.js';
+import { ensureOwnerWorkspace } from './workspace.js';
+import { patchEnvFile } from './env-file.js';
+export { routeTurn, DEFAULT_EXEC_TRIGGERS } from './lanes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const CODEX_BIN = process.env.CODEX_BIN || 'codex';
+// Credential refresh may atomically replace files outside the chat workspace.
+// Opt in explicitly; these extra write roots must never apply to guests.
+const OWNER_WRITABLE_DIRS = (() => {
+  try {
+    const dirs = JSON.parse(process.env.CODEX_OWNER_WRITABLE_DIRS || '[]');
+    if (!Array.isArray(dirs) || dirs.some((dir) =>
+      typeof dir !== 'string' || !path.isAbsolute(dir) || dir.includes('\0'))) {
+      throw new Error('invalid directories');
+    }
+    return dirs;
+  } catch {
+    throw new Error('CODEX_OWNER_WRITABLE_DIRS must be a JSON array of absolute directory paths');
+  }
+})();
 export const WORKSPACE_DIR =
   process.env.WORKSPACE_DIR || path.resolve(__dirname, '..', 'workspace');
 
@@ -97,6 +115,8 @@ function ensureMemoryIndex() {
   }
 }
 ensureMemoryIndex();
+const workspaceInit = ensureOwnerWorkspace(WORKSPACE_DIR);
+if (!workspaceInit.ok) console.error(workspaceInit.problem);
 export function resolveTimeouts(env = process.env) {
   const positiveNumber = (value, fallback) => {
     const parsed = Number(value);
@@ -115,6 +135,8 @@ const { idleTimeoutMs: CODEX_IDLE_TIMEOUT_MS, maxRuntimeMs: CODEX_MAX_RUNTIME_MS
   resolveTimeouts();
 let CODEX_MODEL = process.env.CODEX_MODEL || '';
 let CODEX_REASONING_EFFORT = process.env.CODEX_REASONING_EFFORT || '';
+let CODEX_EXEC_MODEL = process.env.CODEX_EXEC_MODEL || '';
+let CODEX_EXEC_EFFORT = process.env.CODEX_EXEC_EFFORT || '';
 const CODEX_SERVICE_TIER = process.env.CODEX_SERVICE_TIER || '';
 const CODEX_NETWORK_ACCESS = !/^(0|false|no)$/i.test(
   process.env.CODEX_NETWORK_ACCESS || 'true'
@@ -130,10 +152,12 @@ const sessions = loadSessions(); // { [chatId]: threadId }
 const running = new Map(); // { [chatId]: ChildProcess }
 
 export const MODEL_ALIASES = {
+  astra: 'gpt-6-astra',
+  luna: 'gpt-5.6-luna',
   sol: 'gpt-5.6-sol',
   terra: 'gpt-5.6-terra',
 };
-export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 /**
  * 启动自检：确认桥接实际会调用的那个 codex 可用。
@@ -197,24 +221,9 @@ export function getRuntimeConfig() {
     model: CODEX_MODEL,
     effort: CODEX_REASONING_EFFORT,
     serviceTier: CODEX_SERVICE_TIER,
+    execModel: CODEX_EXEC_MODEL,
+    execEffort: CODEX_EXEC_EFFORT,
   };
-}
-
-function patchEnvFile(updates) {
-  const envPath = path.resolve(__dirname, '..', '.env');
-  try {
-    const lines = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf8').split('\n') : [];
-    for (const [key, value] of Object.entries(updates)) {
-      const index = lines.findIndex((line) => line.startsWith(`${key}=`));
-      const comment = index >= 0 ? (lines[index].match(/\s+#.*$/)?.[0] ?? '') : '';
-      const next = `${key}=${value}${comment}`;
-      if (index >= 0) lines[index] = next;
-      else lines.push(next);
-    }
-    fs.writeFileSync(envPath, lines.join('\n'));
-  } catch (error) {
-    console.error('[config] 回写 .env 失败:', error?.message ?? error);
-  }
 }
 
 // 别名解析与校验：非法值回落到全局配置并告警，不把垃圾直接传给 CLI。
@@ -239,8 +248,28 @@ export function normalizeEffort(v) {
   return e;
 }
 
-export function setRuntimeConfig({ model, effort } = {}, { persist = true } = {}) {
+export function setRuntimeConfig({ model, effort, execModel, execEffort } = {}, { persist = true } = {}) {
   const updates = {};
+  // Validate the entire update before mutating any runtime state.
+  const values = { model, effort, execModel, execEffort };
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined || value === null || value === '') continue;
+    const raw = String(value).trim();
+    const isEffort = key.toLowerCase().includes('effort');
+    if (key === 'execModel' && /^(off|none|无|关闭)$/i.test(raw)) continue;
+    if (isEffort ? !normalizeEffort(raw) : !normalizeModel(raw)) {
+      throw new Error(`${isEffort ? '思考档' : '模型名'}不合法：${value}`);
+    }
+  }
+  if (execModel !== undefined && execModel !== null && execModel !== '') {
+    CODEX_EXEC_MODEL = /^(off|none|无|关闭)$/i.test(String(execModel).trim())
+      ? '' : normalizeModel(execModel);
+    updates.CODEX_EXEC_MODEL = CODEX_EXEC_MODEL;
+  }
+  if (execEffort !== undefined && execEffort !== null && execEffort !== '') {
+    CODEX_EXEC_EFFORT = normalizeEffort(execEffort);
+    updates.CODEX_EXEC_EFFORT = CODEX_EXEC_EFFORT;
+  }
   if (model !== undefined && model !== null && model !== '') {
     const resolved = MODEL_ALIASES[String(model).toLowerCase()] ?? String(model).trim();
     if (!/^[a-zA-Z0-9._-]+$/.test(resolved)) throw new Error(`模型名不合法：${model}`);
@@ -255,12 +284,14 @@ export function setRuntimeConfig({ model, effort } = {}, { persist = true } = {}
     CODEX_REASONING_EFFORT = resolved;
     updates.CODEX_REASONING_EFFORT = resolved;
   }
-  if (persist && Object.keys(updates).length) patchEnvFile(updates);
+  if (persist && Object.keys(updates).length) patchEnvFile(path.resolve(__dirname, '..', '.env'), updates);
   return getRuntimeConfig();
 }
 
 // 上下文接近压缩点时提醒机器人先固化记忆的阈值（0 = 关闭）
 const CONTEXT_NUDGE_TOKENS = Number(process.env.CONTEXT_NUDGE_TOKENS ?? 850_000);
+// Context comes from the local rollout's last request usage, never aggregate JSONL turn usage.
+const contextThresholds = new Map();
 const contextSize = new Map();  // chatId → 最近一轮喂入的上下文规模
 const nudgePending = new Set(); // 待注入提醒的会话
 
@@ -293,12 +324,17 @@ export function shouldRecycleSession(chatId) {
   if (!memoryFlushed.has(chatId)) return false;
   memoryFlushed.delete(chatId);
   const ctx = contextSize.get(chatId) ?? 0;
-  return ctx >= CONTEXT_NUDGE_TOKENS; // 仍然很大才回收；已经小了就不折腾
+  const threshold = contextThresholds.get(chatId) ?? CONTEXT_NUDGE_TOKENS;
+  return threshold > 0 && ctx >= threshold; // 仍然很大才回收；已经小了就不折腾
 }
 
-function noteContext(chatId, ctx) {
+function noteContext(chatId, ctx, modelContextWindow) {
   contextSize.set(chatId, ctx);
-  if (CONTEXT_NUDGE_TOKENS > 0 && ctx >= CONTEXT_NUDGE_TOKENS && !nudgePending.has(chatId)) {
+  const threshold = CONTEXT_NUDGE_TOKENS > 0
+    ? Math.min(CONTEXT_NUDGE_TOKENS, Math.floor(modelContextWindow * 0.9)) : 0;
+  contextThresholds.set(chatId, threshold);
+  if (threshold <= 0 || ctx < threshold) nudgePending.delete(chatId);
+  if (threshold > 0 && ctx >= threshold && !nudgePending.has(chatId)) {
     nudgePending.add(chatId);
     console.log(`[context] ${chatId} 上下文 ${ctx.toLocaleString()} ≥ 阈值，下一轮将提醒固化记忆`);
   }
@@ -384,7 +420,9 @@ export function resetSession(chatId) {
   // 代际 +1：正在跑的那一轮结束时不得把旧 session 写回来（否则 /new 被静默撤销）
   resetGeneration.set(chatId, (resetGeneration.get(chatId) ?? 0) + 1);
   contextSize.delete(chatId);
+  contextThresholds.delete(chatId);
   nudgePending.delete(chatId);
+  nudgeInFlight.delete(chatId);
   memoryFlushed.delete(chatId);
 }
 
@@ -425,13 +463,23 @@ export function loadMemoryIndex(workspaceDir = WORKSPACE_DIR) {
  * 定时任务与聊天是并发的两个 codex 进程、共享同一工作区，写文件必然互相覆盖，
  * 模型会读到别人的 chat_id（进而把排期发错会话）。逐次注入天然无竞态。
  */
-export function buildRuntimeContext(chatId, runtime = {}) {
+export function buildRuntimeContext(chatId, runtime = {}, isOwner = true) {
+  if (!isOwner) return [
+    '[当前运行配置（桥接注入，权威来源）]',
+    `- 模型：${runtime.model || CODEX_MODEL || 'Codex CLI 默认'}`,
+    `- 推理强度：${runtime.reasoningEffort || CODEX_REASONING_EFFORT || 'Codex CLI 默认'}`,
+    '你正在访客工作区运行，没有 owner 的记忆、技能、定时任务或飞书工具。',
+  ].join('\n');
   const realChat = typeof chatId === 'string' && !chatId.startsWith('sched') ? chatId : null;
   return [
     '[当前运行配置（桥接注入，权威来源）]',
     `- 模型：${runtime.model ?? CODEX_MODEL ?? '（Codex CLI 默认）'}`,
     `- 推理强度：${runtime.reasoningEffort ?? CODEX_REASONING_EFFORT ?? '（Codex CLI 默认）'}`,
     `- 服务速度：${runtime.serviceTier ?? CODEX_SERVICE_TIER ?? '（Codex CLI 默认）'}`,
+    ...(CODEX_EXEC_MODEL ? [runtime.lane === 'exec'
+      ? '- 本轮车道：执行。直接执行已经确认的任务，少讨论、产出结果。'
+      : `- 本轮车道：聊天/规划。用户说“执行”或 /do 后切到执行模型 ${CODEX_EXEC_MODEL}，保留会话上下文。`] : []),
+    `- 本轮文件回传目录：./outbox/${safeKey(chatId)}/（文件写到这个目录才会自动发送）`,
     `- 当前会话 chat_id：${realChat ?? '（本次为定时任务，无对应会话）'}`,
     '被问到「你用什么模型/什么档位」时以上面为准，不要凭自身记忆推测。',
     realChat
@@ -632,6 +680,9 @@ export function buildCodexArgs(sid, isOwner = false, attachments = [], runtime =
   const feishuTools = runtime.feishuTools ?? FEISHU_TOOLS;
   // --sandbox 属于 `codex exec` 而不是 `codex exec resume`，必须放在 resume 之前。
   const args = ['exec', '--sandbox', isOwner ? 'workspace-write' : 'read-only'];
+  if (isOwner) {
+    for (const dir of OWNER_WRITABLE_DIRS) args.push('--add-dir', dir);
+  }
   if (isOwner && ignoreExecRules) args.push('--ignore-rules');
   if (approvalPolicy) {
     args.push('--config', `approval_policy=${JSON.stringify(approvalPolicy)}`);
@@ -647,7 +698,7 @@ export function buildCodexArgs(sid, isOwner = false, attachments = [], runtime =
     );
     args.push(
       '--config',
-      'mcp_servers.feishu.env_vars=["FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_DOMAIN"]'
+      'mcp_servers.feishu.env_vars=["FEISHU_APP_ID","FEISHU_APP_SECRET","FEISHU_DOMAIN","LARKSUITE_CLI_CONFIG_DIR"]'
     );
   }
   if (reasoningEffort) {
@@ -670,25 +721,55 @@ export function buildCodexArgs(sid, isOwner = false, attachments = [], runtime =
   return args;
 }
 
+export function buildCodexInvocation(chatId, isOwner = false, attachments = [], opts = {}) {
+  const wantExec = opts.lane === 'exec'
+    || (opts.lane === undefined && String(chatId).startsWith('sched:'));
+  const lane = wantExec && CODEX_EXEC_MODEL ? 'exec' : 'chat';
+  const model = normalizeModel(opts.model)
+    ?? (lane === 'exec' ? CODEX_EXEC_MODEL : CODEX_MODEL);
+  const effort = normalizeEffort(opts.effort)
+    ?? (lane === 'exec' ? CODEX_EXEC_EFFORT || CODEX_REASONING_EFFORT : CODEX_REASONING_EFFORT);
+  const sid = isEphemeral(chatId) ? null : opts.resumeId ?? sessions[chatId];
+  const args = buildCodexArgs(sid, isOwner, attachments, { model, reasoningEffort: effort });
+  return { args, cwd: args.cwd, model, effort, lane };
+}
+
 function runCodexOnce(
   chatId,
   prompt,
   isOwner = false,
   attachments = [],
-  onProgress = null
+  onProgress = null,
+  opts = {}
 ) {
   if (isOwner) syncSkills(); // 访客工作区没有技能目录，也不该有
-  const sid = sessions[chatId];
-  const args = buildCodexArgs(sid, isOwner, attachments);
+  const { args, cwd, model, effort, lane } = buildCodexInvocation(chatId, isOwner, attachments, opts);
+  const resumedSid = opts.resumeId ?? sessions[chatId];
+  const startedGeneration = resetGeneration.get(chatId) ?? 0;
+  const validSession = () => !isEphemeral(chatId)
+    && (resetGeneration.get(chatId) ?? 0) === startedGeneration;
+  fs.mkdirSync(outboxDirFor(chatId, isOwner), { recursive: true });
 
   return new Promise((resolve, reject) => {
     // cwd 必须按身份分叉：read-only 沙箱允许读 cwd 下的一切，
     // 共用工作区等于把 owner 的 memory/ 直接摊给访客
-    const child = spawn(CODEX_BIN, args, { cwd: workspaceFor(isOwner), env: process.env });
+    const child = spawn(CODEX_BIN, args, { cwd, env: process.env });
     running.set(chatId, child);
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let producedOutput = false;
+    let turnCompleted = false;
+    let eventBuffer = '';
+    const inspectLine = (line) => {
+      try {
+        const event = JSON.parse(line);
+        if (/^item\.(started|updated|completed)$/.test(event.type)) producedOutput = true;
+        if (event.type === 'turn.completed') turnCompleted = true;
+        // turn.completed.usage sums tokens across tool rounds. It cannot measure
+        // current context occupancy and must never trigger memory recycling.
+      } catch {}
+    };
     let progressQueue = Promise.resolve();
     const progressParser = createJsonlProgressParser((text) => {
       if (!onProgress) return;
@@ -699,9 +780,11 @@ function runCodexOnce(
     const fail = (error) => {
       if (settled) return;
       settled = true;
-      running.delete(chatId);
+      if (running.get(chatId) === child) running.delete(chatId);
+      error.producedOutput = producedOutput;
       reject(error);
     };
+    const idleLimit = /^(xhigh|max|ultra)$/.test(effort) ? CODEX_IDLE_TIMEOUT_MS * 3 : CODEX_IDLE_TIMEOUT_MS;
     let idleTimer;
     const clearTimers = () => {
       clearTimeout(idleTimer);
@@ -712,8 +795,8 @@ function runCodexOnce(
       idleTimer = setTimeout(() => {
         clearTimers();
         child.kill('SIGKILL');
-        fail(new Error(`Codex CLI 无活动超时（${CODEX_IDLE_TIMEOUT_MS / 1000}s）`));
-      }, CODEX_IDLE_TIMEOUT_MS);
+        fail(new Error(`Codex CLI 无活动超时（${idleLimit / 1000}s）`));
+      }, idleLimit);
     };
     const maxRuntimeTimer = setTimeout(() => {
       clearTimers();
@@ -724,6 +807,10 @@ function runCodexOnce(
 
     child.stdout.on('data', (d) => {
       stdout += d;
+      eventBuffer += d;
+      const lines = eventBuffer.split(/\r?\n/);
+      eventBuffer = lines.pop() || '';
+      for (const line of lines) inspectLine(line);
       progressParser.push(d);
       armIdleTimer();
     });
@@ -735,10 +822,14 @@ function runCodexOnce(
       clearTimers();
       fail(new Error(`Codex CLI 启动失败: ${e.message}`));
     });
+    child.stdin.on('error', (error) => {
+      if (error.code !== 'EPIPE') console.error('[stdin]', error.message);
+    });
     child.on('close', async (code) => {
       clearTimers();
-      running.delete(chatId);
+      if (running.get(chatId) === child) running.delete(chatId);
       if (settled) return;
+      if (eventBuffer) inspectLine(eventBuffer);
       if (child.__cancelled) {
         const error = new Error('CANCELLED');
         error.cancelled = true;
@@ -747,13 +838,32 @@ function runCodexOnce(
       progressParser.finish();
       await progressQueue;
       const out = parseJsonl(stdout);
-      if (out.threadId) {
+      if (out.threadId && validSession()) {
         sessions[chatId] = out.threadId;
         saveSessions(sessions);
       }
       if (out.error) return fail(new Error(out.error.slice(0, 500)));
       if (code !== 0 && !out.answer) {
         return fail(new Error(`Codex CLI 失败(code ${code}): ${stderr.slice(-500)}`));
+      }
+      if (isOwner && validSession() && (!turnCompleted || code !== 0)) {
+        // Returning partial text is not proof that the requested memory flush ran.
+        memoryFlushed.delete(chatId);
+        if (nudgeInFlight.delete(chatId)) nudgePending.add(chatId);
+      }
+      if (isOwner && validSession() && turnCompleted && code === 0) {
+        const context = readCodexContext(out.threadId || resumedSid);
+        if (context) {
+          noteContext(chatId, context.tokens, context.modelContextWindow);
+          if (nudgeInFlight.delete(chatId)) memoryFlushed.add(chatId);
+        } else {
+          // Never recycle using an earlier turn's stale occupancy.
+          contextSize.delete(chatId);
+          contextThresholds.delete(chatId);
+          nudgePending.delete(chatId);
+          nudgeInFlight.delete(chatId);
+          memoryFlushed.delete(chatId);
+        }
       }
       settled = true;
       resolve(out.answer || String(stdout).trim());
@@ -762,7 +872,7 @@ function runCodexOnce(
     child.stdin.end(
       buildAutonomousPrompt(prompt, {
         memoryIndex: isOwner ? loadMemoryIndex() : '',
-        runtimeContext: buildRuntimeContext(chatId),
+        runtimeContext: buildRuntimeContext(chatId, { model, reasoningEffort: effort, lane }, isOwner),
       })
     );
   });
@@ -785,20 +895,30 @@ const NEVER_RETRY = /Not logged in|OAuth|authenticate|Invalid API|超时|CANCELL
  * 只重试「还没动过手」的早期失败：一旦模型开始输出，就可能已经写过文件、
  * 发过消息、改过记忆——整段重放会造成双写，比不重试更糟。
  */
-export async function runCodex(chatId, prompt, isOwner = false, attachments = [], onProgress = null) {
+export async function runCodex(chatId, prompt, isOwner = false, attachments = [], onProgress = null, opts = {}) {
+  const startedGeneration = resetGeneration.get(chatId) ?? 0;
+  const restoreFailedNudge = () => {
+    if ((resetGeneration.get(chatId) ?? 0) === startedGeneration && nudgeInFlight.delete(chatId)) {
+      nudgePending.add(chatId);
+    }
+  };
   for (let attempt = 0; ; attempt++) {
     try {
-      return await runCodexOnce(chatId, prompt, isOwner, attachments, onProgress);
+      return await runCodexOnce(chatId, prompt, isOwner, attachments, onProgress, opts);
     } catch (e) {
       const msg = String(e?.message ?? e);
       if (e?.producedOutput && !e?.cancelled && RETRYABLE.test(msg)) {
         console.log(`[retry] ${chatId} 已产生输出，断连后不自动重放（避免重复写入/重复发送）`);
         e.message = `${msg}\n（任务已执行到一半，为避免重复写入未自动重试——请确认副作用后手动重发）`;
+        restoreFailedNudge();
         throw e;
       }
       const retryable =
         !e?.cancelled && !NEVER_RETRY.test(msg) && RETRYABLE.test(msg) && attempt < CODEX_MAX_RETRIES;
-      if (!retryable) throw e;
+      if (!retryable) {
+        restoreFailedNudge();
+        throw e;
+      }
       const delay = RETRY_DELAYS_MS[attempt] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1];
       console.log(
         `[retry] ${chatId} 网络类失败，${delay / 1000}s 后重试（${attempt + 1}/${CODEX_MAX_RETRIES}）：${msg.slice(0, 120)}`
@@ -808,7 +928,12 @@ export async function runCodex(chatId, prompt, isOwner = false, attachments = []
           await onProgress(`⚠️ 连接中断，${delay / 1000} 秒后自动重试（第 ${attempt + 1}/${CODEX_MAX_RETRIES} 次）`);
         } catch {}
       }
-      await sleepAbortable(chatId, delay);
+      try {
+        await sleepAbortable(chatId, delay);
+      } catch (error) {
+        restoreFailedNudge();
+        throw error;
+      }
     }
   }
 }

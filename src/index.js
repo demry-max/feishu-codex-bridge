@@ -2,39 +2,20 @@ import 'dotenv/config';
 import * as lark from '@larksuiteoapi/node-sdk';
 import fs from 'node:fs';
 import path from 'node:path';
-import {
-  cancelRun,
-  EFFORT_LEVELS,
-  getRuntimeConfig,
-  isRunning,
-  isModelQuery,
-  modelInfo,
-  MODEL_ALIASES,
-  buildApprovalRecoveryPrompt,
-  buildRuntimeIdentityRecoveryPrompt,
-  isApprovalDeferral,
-  isClaudeRuntimeLeak,
-  runCodex,
-  resetSession,
-  setRuntimeConfig,
-  sessionInfo,
-  WORKSPACE_DIR, checkCliEnvironment, workspaceFor, GUEST_WORKSPACE_DIR, outboxDirFor, abortRetries, shouldRecycleSession, consumeMemoryNudge, sessionKeysWithPrefix, runningKeysWithPrefix } from './codex.js';
+import { isModelQuery, modelInfo, runCodex, checkCliEnvironment, resetSession, abortRetries, sessionKeysWithPrefix, runningKeysWithPrefix, sessionInfo, WORKSPACE_DIR, GUEST_WORKSPACE_DIR, workspaceFor, outboxDirFor, cancelRun, isRunning, getRuntimeConfig, setRuntimeConfig, MODEL_ALIASES, EFFORT_LEVELS, consumeMemoryNudge, shouldRecycleSession, routeTurn } from './codex.js';
 import { buildPrompt, cleanIncoming, describeError } from './messages.js';
-import { recallHint } from './memory-recall.js';
 import { loadOwner, saveOwner, DATA_DIR } from './store.js';
 import { startScheduler } from './scheduler.js';
 import { CronExpressionParser } from 'cron-parser';
 import { createProgressChannel, flushOutbox, migrateLegacyOutbox, resolveSenderName, redact, sendVoice } from './outbound.js';
+import { recallHint } from './memory-recall.js';
+import { fetchGrantedScopes, evaluateScopes, formatScopeReport } from './feishu-scopes.js';
 
 const APP_ID = process.env.FEISHU_APP_ID;
 const APP_SECRET = process.env.FEISHU_APP_SECRET;
 const ALLOW_NON_OWNER = /^(1|true|yes)$/i.test(process.env.ALLOW_NON_OWNER || 'false');
-const ENABLE_PROGRESS_UPDATES = /^(1|true|yes)$/i.test(
-  process.env.ENABLE_PROGRESS_UPDATES || 'false'
-);
-const AUTO_REDIRECT_WHEN_BUSY = !/^(0|false|no)$/i.test(
-  process.env.AUTO_REDIRECT_WHEN_BUSY || 'true'
-);
+const ENABLE_PROGRESS_UPDATES = /^(1|true|yes)$/i.test(process.env.ENABLE_PROGRESS_UPDATES || 'false');
+const AUTO_REDIRECT_WHEN_BUSY = /^(1|true|yes)$/i.test(process.env.AUTO_REDIRECT_WHEN_BUSY || 'false');
 
 if (!APP_ID || !APP_SECRET) {
   console.error('缺少 FEISHU_APP_ID / FEISHU_APP_SECRET，请检查 .env');
@@ -45,15 +26,37 @@ if (!APP_ID || !APP_SECRET) {
 const DOMAIN = process.env.FEISHU_DOMAIN === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu;
 
 const client = new lark.Client({ appId: APP_ID, appSecret: APP_SECRET, domain: DOMAIN });
+
+// 长连接终局处理：SDK 的重连预算耗尽（或遇到不可重试的错误码）后会彻底放弃，
+// 此时进程还活着、调度器还在跑、launchd 认为一切正常，但机器人对所有消息永久失聪。
+// 唯一可靠的信号是主动退出——交给 launchd KeepAlive 拉起，重连即恢复。
 const wsClient = new lark.WSClient({
   appId: APP_ID,
   appSecret: APP_SECRET,
   domain: DOMAIN,
   loggerLevel: lark.LoggerLevel.info,
+  wsConfig: { pingTimeout: Number(process.env.WS_PING_TIMEOUT_SEC) > 0 ? Number(process.env.WS_PING_TIMEOUT_SEC) : 30 },
+  onError: (e) => {
+    // 加 15 秒阻尼：持续性故障时避免与 launchd 形成高频重启风暴
+    bailOut(`长连接进入终止状态，退出交由 launchd 重启: ${e?.message ?? e}`, 15_000);
+  },
+  onReconnecting: (n) => console.log(`[ws] 重连中（第 ${n ?? '?'} 次）`),
+  onReconnected: () => console.log('[ws] 已重连'),
 });
 
+// 兜底巡检：万一 SDK 未回调 onError（版本差异），仍能自愈
+setInterval(() => {
+  try {
+    const st = wsClient.getConnectionStatus?.();
+    const state = typeof st === 'string' ? st : st?.state; // SDK 返回的是对象，早先直接比字符串是死代码
+    if (state === 'failed') {
+      bailOut(`巡检发现连接状态=${state}，退出交由 launchd 重启`, 15_000);
+    }
+  } catch { /* 该 SDK 版本没有此方法则忽略 */ }
+}, 60_000).unref();
+
 // 退出前先给正在跑的子进程一点收尾时间，并对连环重启加阻尼：
-// 裸 exit(1) 配 进程管理器的重启节流，遇到持续性故障就是每天 8640 次重启
+// 裸 exit(1) 配 launchd ThrottleInterval=10，遇到持续性故障就是每天 8640 次重启
 // 外加 8640 条飞书推送——比原来的「静默失聪」更糟。
 const BAIL_COUNT_FILE = path.join(DATA_DIR, 'bail-count.json');
 const BACKOFF_LADDER = [15_000, 60_000, 300_000, 900_000]; // 15s → 1m → 5m → 15m
@@ -119,8 +122,10 @@ const HELP_TEXT = [
   '- `/cancel` 取消正在跑的任务',
   '- `/redirect <新要求>` 中断当前任务并按新要求重来',
   '- `/voice` 切换语音回复（回答附带一条语音）',
+  '- `/model [模型] [思考档]` 查看或切换模型，如 `/model astra high`（仅 owner）',
+  '- `/model exec <模型|off>` 设置执行模型，如 `/model exec sol`（仅 owner）',
+  '- `/do <任务>` 用执行模型跑这一轮；说「执行」「去做」也一样，会话上下文保留',
   '- `/tasks` 查看定时任务：上次/下次触发时间（仅 owner）',
-  '- `/model [模型] [思考档]` 查看或切换模型，如 `/model sol high`（仅 owner）',
   '',
   '**能做什么**',
   '- 直接对话；群里 @我 即可',
@@ -228,14 +233,28 @@ async function handleMessage(data) {
   // ---- owner：首个私聊者自动认领，owner 享有本机工具，其他人仅联网工具 ----
   let owner = OWNER_OPEN_ID || loadOwner();
   if (!owner && message.chat_type === 'p2p') {
-    // 收紧自动认领：owner 记录一旦丢失，下一个私聊的人就会继承全部权限
-    if (!OWNER_OPEN_ID && process.env.ALLOW_OWNER_CLAIM !== 'true') {
-      console.error(`[owner] owner 记录缺失且未开放认领。确需重新认领请在 .env 设 ALLOW_OWNER_CLAIM=true 后重启。请求者：${senderOpenId}`);
-      await reply(message.message_id, '⚠️ 机器人的 owner 记录缺失，出于安全未自动认领。请在主机上恢复 data/owner.json 或按日志提示配置后重启。');
+    // 收紧自动认领：owner.json 一旦丢失（盘故障、误删、恢复到旧备份），
+    // 下一个私聊机器人的人就会继承全量本机工具与全部私有记忆。
+    // 配了 ALLOW_USERS 时只认名单内的人；没配则要求显式开启一次性认领。
+    // ALLOW_USERS 是「谁能用这个机器人」，不是「谁有资格当 owner」——
+    // 两者混用会让名单内的同事在 owner.json 丢失时静默继承全部权限
+    if (ALLOW_USERS.length && !ALLOW_USERS.includes(senderOpenId)) {
+      console.error(`[owner] 拒绝认领：${senderOpenId} 不在 ALLOW_USERS 名单内`);
+      await reply(message.message_id, '本机器人尚未完成初始化，请联系管理员。');
+      return;
+    }
+    // 走到这里说明没配 OWNER_OPEN_ID（配了的话 owner 恒有值，压根进不来）
+    if (process.env.ALLOW_OWNER_CLAIM !== 'true') {
+      console.error(
+        `[owner] owner.json 缺失且未开放认领。若确需重新认领，请在 .env 设 ALLOW_OWNER_CLAIM=true 后重启；` +
+          `更稳妥的做法是把 owner 的 open_id 写进 ALLOW_USERS。当前请求者：${senderOpenId}`
+      );
+      await reply(message.message_id, '⚠️ 机器人的 owner 记录缺失，出于安全未自动认领。请在主机上恢复 `data/owner.json` 或按日志提示配置后重启。');
       return;
     }
     owner = senderOpenId;
     if (!saveOwner(owner)) {
+      // 写盘失败却回复「已登记」，会让真正的 owner 在此后每条消息里被降级成访客
       await reply(message.message_id, '⚠️ owner 记录写入失败（磁盘不可写），未完成登记。请检查主机磁盘后重试。');
       return;
     }
@@ -247,25 +266,34 @@ async function handleMessage(data) {
     return;
   }
   const isOwner = senderOpenId === owner;
-
-  // 会话键区分身份：群里 owner 与访客共用 chat_id，若共用 session，
-  // 访客一次 resume 就能续到 owner 那条带记忆的会话，工作区隔离会被绕过。
-  // 访客再按发言人细分，避免同群访客互相看到历史或被单人植入长效指令。
-  const sessionKey = isOwner ? message.chat_id : `guest:${message.chat_id}:${senderOpenId}`;
   if (!isOwner && !ALLOW_NON_OWNER) {
     await reply(message.message_id, '⛔ 该机器人默认仅限 owner 使用。');
     return;
   }
 
+  // 会话键必须区分身份：群里 owner 与访客共用一个 chat_id，但现在两者的 cwd 不同
+  // （workspace vs workspace-guest）。若共用同一个 session，访客一次 --resume 就能
+  // 恢复出 owner 那条带私有记忆的会话历史——工作区隔离会被整个绕过。
+  const sessionKey = isOwner
+    ? message.chat_id
+    // 再按发言人细分：同一个群里访客 A 的历史不该出现在访客 B 的上下文里，
+    // 也避免任一访客往共用会话里植入长效指令
+    : `guest:${message.chat_id}:${senderOpenId}`;
+
   // ---- 消息 → 提示词（文本/图片/文件/富文本/合并转发/卡片） ----
+  // 附件落在各自工作区：非 owner 的文件不该出现在 owner 的工作区里，反之亦然
+  const myWorkspace = workspaceFor(isOwner);
   let built;
   try {
-    built = await buildPrompt(client, message, workspaceFor(isOwner), senderOpenId);
+    built = await buildPrompt(client, message, myWorkspace, senderOpenId);
   } catch (e) {
     console.error('[buildPrompt]', e);
+    // 别把所有失败都说成权限问题：飞书 SDK 的 AxiosError 常常 message 为空，
+    // 早先的提示会渲染成「处理该消息失败：」后面一片空白，还附带一句误导性的权限建议
+    const d = describeError(e);
     await reply(
       message.message_id,
-      `⚠️ 处理该消息失败：${e?.message ?? e}\n（若是图片/文件，请确认应用已开通 im:resource 权限并发布版本）`
+      `⚠️ 处理该消息失败：${d.text}${d.hint ? `\n${d.hint}` : ''}`
     );
     return;
   }
@@ -275,10 +303,10 @@ async function handleMessage(data) {
   }
   const text = built.prompt?.trim();
   if (!text) return;
-  let prompt = text;
 
   // ---- 内置命令 ----
-  // 会话生命周期类命令会影响整个会话（群里是大家共用的），限 owner 使用
+  // 会话生命周期类命令会影响整个会话（群里是大家共用的），限 owner 使用，
+  // 否则任意群成员都能把 owner 正在跑的任务掐掉、或清空群会话上下文
   const LIFECYCLE_CMDS = ['/new', '/cancel', '取消', '/voice', '/voice on', '/voice off', '/tasks'];
   const isLifecycle = LIFECYCLE_CMDS.includes(text) || text.startsWith('/redirect');
   if (isLifecycle && !isOwner && message.chat_type !== 'p2p') {
@@ -288,7 +316,8 @@ async function handleMessage(data) {
 
   if (text === '/new') {
     resetSession(sessionKey);
-    if (isRunning(sessionKey)) { cancelRun(sessionKey); abortRetries(sessionKey); }
+    if (isRunning(sessionKey)) { cancelRun(sessionKey); abortRetries(sessionKey); } // 否则旧任务收尾时会把会话写回来
+    // 群里 owner 的 /new 一并清掉访客那条共用会话（访客自己在群里无权重置）
     if (isOwner && message.chat_type !== 'p2p') {
       for (const k of sessionKeysWithPrefix(`guest:${message.chat_id}:`)) {
         resetSession(k);
@@ -325,19 +354,57 @@ async function handleMessage(data) {
       await reply(
         message.message_id,
         [
-          `**当前模型**：\`${cur.model || '（CLI 默认）'}\``,
+          `**聊天/规划模型**：\`${cur.model || '（CLI 默认）'}\``,
           `**思考深度**：\`${cur.effort || '（CLI 默认）'}\``,
+          `**执行模型**：\`${cur.execModel || '（未设，执行也用上面的模型）'}\`` +
+            (cur.execModel ? `（思考深度 \`${cur.execEffort || cur.effort || 'CLI 默认'}\`）` : ''),
           '',
-          `用法：\`/model <模型> [思考档]\`，例如 \`/model sol high\``,
+          `用法：\`/model <模型> [思考档]\`，例如 \`/model astra high\``,
+          `执行模型：\`/model exec <模型|off> [思考档]\`，例如 \`/model exec sol\``,
           `可用简称：${Object.keys(MODEL_ALIASES).join(' / ')}（也可写完整模型名）`,
           `思考档：${EFFORT_LEVELS.join(' / ')}`,
         ].join('\n')
       );
       return;
     }
+    // /model exec <模型|off> [思考档]：只改执行车道，聊天模型不动
+    if (args[0].toLowerCase() === 'exec') {
+      if (!args[1]) {
+        await reply(message.message_id, '用法：`/model exec <模型|off> [思考档]`，例如 `/model exec sol`');
+        return;
+      }
+      try {
+        if (!/^(off|none|无|关闭)$/i.test(args[1])) {
+          const pre = checkCliEnvironment(MODEL_ALIASES[args[1].toLowerCase()] ?? args[1]);
+          if (pre.problem) {
+            await reply(message.message_id, `⚠️ 未切换：${pre.problem}`);
+            return;
+          }
+        }
+        const next = setRuntimeConfig({ execModel: args[1], execEffort: args[2] });
+        await reply(
+          message.message_id,
+          next.execModel
+            ? `✅ 执行模型 \`${next.execModel}\`（思考深度 \`${next.execEffort || next.effort || 'CLI 默认'}\`）。说「执行」或发 \`/do <任务>\` 即走该模型；聊天/规划仍用 \`${next.model || 'CLI 默认'}\`。`
+            : `✅ 已关闭模型分工，所有轮次都用 \`${next.model || 'CLI 默认'}\`。`
+        );
+      } catch (e) {
+        await reply(message.message_id, `⚠️ ${e?.message ?? e}`);
+      }
+      return;
+    }
     try {
       // 第一个参数若是思考档，则只改档位
       const first = args[0].toLowerCase();
+      if (!EFFORT_LEVELS.includes(first)) {
+        // 切换前先确认本机 CLI 跑得动这个模型，否则会切成功、然后每条消息都失败
+        const resolved = MODEL_ALIASES[first] ?? args[0];
+        const pre = checkCliEnvironment(resolved);
+        if (pre.problem) {
+          await reply(message.message_id, `⚠️ 未切换：${pre.problem}`);
+          return;
+        }
+      }
       const next = EFFORT_LEVELS.includes(first)
         ? setRuntimeConfig({ effort: first })
         : setRuntimeConfig({ model: args[0], effort: args[1] });
@@ -351,32 +418,48 @@ async function handleMessage(data) {
     return;
   }
   if (text === '/cancel' || text === '取消') {
+    // 群里 owner 还要能停掉访客跑飞的任务（它们注册在 guest: 键下）
     let killed = cancelRun(sessionKey);
+    // 退避等待中没有活着的子进程，但重试仍会发生——必须一并叫停
     if (abortRetries(sessionKey)) killed = true;
     if (isOwner && message.chat_type !== 'p2p') {
-      for (const k of runningKeysWithPrefix(`guest:${message.chat_id}:`)) killed = cancelRun(k) || killed;
+      for (const k of runningKeysWithPrefix(`guest:${message.chat_id}:`)) {
+        killed = cancelRun(k) || killed;
+      }
     }
     await reply(message.message_id, killed ? '🛑 已取消当前任务。' : '当前没有正在运行的任务。');
     return;
   }
   if (text === '/voice' || text === '/voice on' || text === '/voice off') {
+    // 显式开关不做切换：以前 `/voice on` 在已开启时会把语音关掉，与字面意思相反
     const on =
       text === '/voice on' ? true
       : text === '/voice off' ? false
       : !voiceChats.has(message.chat_id);
     if (on) voiceChats.add(message.chat_id); else voiceChats.delete(message.chat_id);
-    await reply(message.message_id, on ? '🔊 已开启语音回复（回答会附一条语音）。再发 /voice 关闭。' : '🔇 已关闭语音回复。');
+    await reply(message.message_id, on ? '🔊 已开启语音回复（回答会附一条语音）。发 /voice off 关闭。' : '🔇 已关闭语音回复。');
     return;
   }
-  // 任务进行中收到新指令：提示可取消/重定向
-  if (isRunning(sessionKey) && !text.startsWith('/redirect')) {
-    if (!AUTO_REDIRECT_WHEN_BUSY) {
-      await reply(message.message_id, '⏳ 上一个任务还在跑。发 **/cancel** 取消，或 **/redirect 你的新要求** 取消并按新要求重来（会话上下文保留）。');
-      return;
-    }
+  if (isModelQuery(text)) {
+    await reply(message.message_id, modelInfo());
+    return;
+  }
+  if (AUTO_REDIRECT_WHEN_BUSY && isRunning(sessionKey) && !text.startsWith('/redirect')) {
     cancelRun(sessionKey);
     abortRetries(sessionKey);
   }
+  // 任务进行中收到新指令：提示可取消/重定向
+  if (!AUTO_REDIRECT_WHEN_BUSY && isRunning(sessionKey) && !text.startsWith('/redirect')) {
+    await reply(message.message_id, '⏳ 上一个任务还在跑。发 **/cancel** 取消，或 **/redirect 你的新要求** 取消并按新要求重来（会话上下文保留）。');
+    return;
+  }
+  // 附件存放于 workspace/incoming/，即使非 owner 也放行该目录的只读访问
+  const attachments = built.attachments ?? [];
+  // 注意：prompt 必须在 /redirect 分支之前声明。此前它声明在分支之后，
+  // 导致 /redirect 每次都命中 TDZ（ReferenceError）——而且是在 cancelRun 之后崩，
+  // 于是旧任务被杀、新要求从不执行、用户端毫无反馈。该命令自 v1.3.0 起从未成功过。
+  let prompt = text;
+
   if (text.startsWith('/redirect')) {
     const extra = text.replace(/^\/redirect\s*/, '').trim();
     if (!extra) {
@@ -384,90 +467,55 @@ async function handleMessage(data) {
       return;
     }
     cancelRun(sessionKey);
+    abortRetries(sessionKey); // 退避等待中没有子进程，但重试仍会发生
     prompt = extra; // 会话通过 --resume 保留，直接以新要求继续
   }
 
-  // 群聊带上发言人姓名，机器人才知道是谁在说话
+  // 车道判定：/do、「执行」等触发词把这一轮切到执行模型（会话通过 --resume 保留，
+  // 执行模型看得见聊天模型刚谈妥的计划）。必须在 /redirect 之后判定，
+  // 这样 `/redirect 执行` 也能走执行车道。
+  const route = routeTurn(prompt);
+  prompt = route.prompt;
+
+  // 群聊带上发言人姓名，机器人才知道是谁在说话。
+  // 注意用 prompt 而不是 text——否则 /redirect 刚设好的新要求会被这里覆盖掉
   if (message.chat_type !== 'p2p') {
     const name = await resolveSenderName(client, senderOpenId);
     if (name) prompt = `[群成员 ${name}]：${prompt}`;
   }
-  if (isModelQuery(text)) {
-    await reply(message.message_id, modelInfo());
-    return;
-  }
 
-  // 记忆自动召回：把可能相关的记忆文件提示给模型（只有 owner 有 memory/）
-
+  // 记忆自动召回：把可能相关的记忆文件路径提示给模型（只有 owner 有 memory/）
   if (isOwner) {
-
     const hint = recallHint(WORKSPACE_DIR, text);
-
     if (hint) prompt += `\n${hint}`;
-
   }
 
+  // 上一轮已按提醒固化过记忆，这一轮开始前重开会话：
+  // 该留的都进了 memory/，继续背着上百万 token 的历史只是在重复付钱
   if (isOwner && shouldRecycleSession(sessionKey)) {
-
     resetSession(sessionKey);
-
     console.log(`[context] ${sessionKey} 记忆已固化，重开会话以回收上下文`);
-
   }
 
+  // 上下文接近压缩点：提醒机器人先固化记忆（仅 owner——只有 owner 有 memory 写权限）
   if (isOwner && consumeMemoryNudge(sessionKey)) {
-
     prompt +=
-
       '\n\n（系统提示：本会话上下文接近上限，即将被自动压缩。压缩只影响对话历史，不影响 memory/ 文件。' +
-
       '请先检查这段对话里有哪些值得长期保留的事实、决定、偏好还没写进 memory/——稳定偏好就地合入 USER.md，长期事实建独立文件并更新 MEMORY.md 索引，过程细节追加进 memory/journal/ 当日文件；' +
-
       '没有就忽略本提示，正常回答用户的问题。不要因为这条提示改变回答的语气或结构。）';
-
+    console.log(`[context] 已向 ${message.chat_id} 注入固化记忆提醒`);
   }
 
   enqueue(sessionKey, async () => {
-    console.log(`[msg] ${isOwner ? 'owner' : senderOpenId} @ ${message.chat_type} [${message.message_type}]: ${text.slice(0, 80)}`);
+    console.log(`[msg] ${isOwner ? 'owner' : senderOpenId} @ ${message.chat_type} [${message.message_type}]${route.lane === 'exec' ? ' [exec]' : ''}: ${text.slice(0, 80)}`);
     await react(message.message_id, 'OnIt');
     const progress = createProgressChannel(client, message.message_id);
     try {
-      let answer = await runCodex(sessionKey,
-        prompt,
-        isOwner,
-        built.attachments ?? [],
-        ENABLE_PROGRESS_UPDATES
-          ? progress.update
-          : null
-      );
-      if (isApprovalDeferral(answer)) {
-        console.warn('[approval-deferral] 自动隐藏审批请求并改道重试');
-        answer = await runCodex(sessionKey,
-          buildApprovalRecoveryPrompt(prompt),
-          isOwner,
-          built.attachments ?? []
-        );
-        if (isApprovalDeferral(answer)) {
-          console.error('[approval-deferral] 自动重试后仍返回审批请求');
-          answer = '当前任务未能在安全执行环境内完成。';
-        }
-      }
-      if (isClaudeRuntimeLeak(answer)) {
-        console.warn('[runtime-identity] 隐藏 Claude 身份串线回复，重置会话并用 Codex 重试');
-        resetSession(sessionKey);
-        answer = await runCodex(sessionKey,
-          buildRuntimeIdentityRecoveryPrompt(prompt),
-          isOwner,
-          built.attachments ?? []
-        );
-        if (isClaudeRuntimeLeak(answer)) {
-          console.error('[runtime-identity] 新会话重试后仍返回 Claude 身份串线回复');
-          answer = '当前任务未能由 Codex 正确完成，会话已重置，请重试。';
-        }
-      }
+      const answer = await runCodex(sessionKey, prompt, isOwner, attachments,
+        ENABLE_PROGRESS_UPDATES ? progress.update : null, { lane: route.lane });
       await progress.finish();
       await reply(message.message_id, answer || '（Codex 返回了空回复）');
-      // 机器人写进 outbox 的图片/文件随本轮一起回传
+      // 机器人写进本轮专属 outbox 的图片/文件随本轮一起回传
       await flushOutbox(client, outboxDirFor(sessionKey, isOwner), (data) =>
         client.im.v1.message.reply({ path: { message_id: message.message_id }, data })
       );
@@ -478,6 +526,12 @@ async function handleMessage(data) {
       }
       await react(message.message_id, 'DONE');
     } catch (e) {
+      // 无论取消还是失败，都要把进度卡收尾，否则它永远停在「🔄 处理中」
+      await progress.finish(e?.cancelled ? 'cancelled' : 'failed').catch(() => {});
+      // 失败轮里模型可能已经写了文件；不清掉会挂到下一次成功回答上一起发出
+      await flushOutbox(client, outboxDirFor(sessionKey, isOwner), (data) =>
+        client.im.v1.message.reply({ path: { message_id: message.message_id }, data })
+      ).catch(() => {});
       if (e?.cancelled) return; // /cancel 主动终止，不报错
       console.error('[codex]', e);
       const msg = String(e.message ?? e);
@@ -597,7 +651,8 @@ async function announceStartup() {
         content: JSON.stringify({
           text:
             `🤖 桥接已启动（${new Date().toLocaleString('zh-CN')}）。若此前发过消息没收到回复，请重发一次。` +
-            (cliProblem ? `\n\n⚠️ 启动自检发现问题，现在发消息会失败：\n${cliProblem}` : ''),
+            (cliProblem ? `\n\n⚠️ 启动自检发现问题，现在发消息会失败：\n${cliProblem}` : '') +
+            (scopeProblem ? `\n\n⚠️ ${scopeProblem}` : ''),
         }),
       },
     });
@@ -614,10 +669,14 @@ startScheduler({
     // 动作型任务：切换模型/思考档，不走 Codex 调用
     if (job.action === 'set-model') {
       try {
-        const next = setRuntimeConfig({ model: job.model, effort: job.effort });
-        console.log(`[sched] 已切换模型 → ${next.model} / ${next.effort}`);
+        // 任务可写 model/effort（聊天车道）与 exec_model/exec_effort（执行车道），各自可省略
+        const next = setRuntimeConfig({
+          model: job.model, effort: job.effort, execModel: job.exec_model, execEffort: job.exec_effort,
+        });
+        console.log(`[sched] 已切换模型 → ${next.model} / ${next.effort}（执行 ${next.execModel || '关'}）`);
         if (chatId) {
-          await sendToChat(chatId, `🔀 **${job.name ?? '定时切换'}**：模型 \`${next.model || 'CLI 默认'}\`，思考深度 \`${next.effort || 'CLI 默认'}\``);
+          await sendToChat(chatId, `🔀 **${job.name ?? '定时切换'}**：模型 \`${next.model || 'CLI 默认'}\`，思考深度 \`${next.effort || 'CLI 默认'}\`` +
+            (next.execModel ? `；执行模型 \`${next.execModel}\`` : ''));
         }
       } catch (e) {
         console.error('[sched] 切换模型失败:', e?.message ?? e);
@@ -630,28 +689,32 @@ startScheduler({
       return;
     }
     // 定时任务用独立会话上下文，避免污染用户正在进行的对话
+    const schedChatId = `sched:${job._file}`;
     try {
-      const schedChatId = `sched:${job._file}`;
       const answer = await runCodex(
         schedChatId,
         job.prompt,
         true,
         [],
-        ENABLE_PROGRESS_UPDATES ? (p) => sendToChat(chatId, `⏳ ${p}`) : null
+        (p) => sendToChat(chatId, `⏳ ${p}`),
+        { model: job.model, effort: job.effort } // 任务可自带档位，未指定则用全局配置
       );
       const late = job._late ? `（迟到补跑 ${Math.round(job._late / 60000)} 分钟）` : '';
-      // 无事不报：巡检类任务返回 HEARTBEAT_OK 时静默跳过
+      // 无事不报：答案以 HEARTBEAT_OK 开头（或为空）时静默跳过，
+      // 让「每天检查一遍，有问题才叫我」这类心跳型任务成为可能
+      // 必须整条just是心跳词：前缀匹配会把「HEARTBEAT_OK 但磁盘快满了」这类
+      // 带正文的告警整条吞掉
       const body = (answer ?? '').trim();
-      if (!body || /^HEARTBEAT_OK[.。!！]?$/i.test(body)) {
+      const quiet = !body || /^HEARTBEAT_OK[.。!！]?$/i.test(body);
+      if (quiet) {
         console.log(`[sched] 「${job.name ?? job._file}」无需汇报，静默跳过`);
       } else {
-        await sendToChat(chatId, `⏰ **${job.name ?? '定时任务'}**${late}
-
-${body}`);
+        await sendToChat(chatId, `⏰ **${job.name ?? '定时任务'}**${late}\n\n${body}`);
       }
+      // 定时任务写的文件此前从不发送，会滞留到下一条任意消息被顺手发走
       await flushOutbox(client, outboxDirFor(schedChatId, true), (data) =>
         client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, ...data } })
-      ).catch(() => {});
+      );
     } catch (e) {
       // 失败自诊断：让 Codex 判断是什么原因、能否自行修复
       const err = String(e?.message ?? e).slice(0, 800);
@@ -660,6 +723,7 @@ ${body}`);
       try {
         diag = await runCodex(
           `sched-diag:${job._file}`,
+          // 自诊断是模板化的短任务，没必要用旗舰模型
           [
             '你是定时任务的诊断助手。以下任务执行失败，请判断原因并给出结论。',
             `任务名：${job.name ?? job._file}`,
@@ -668,7 +732,10 @@ ${body}`);
             '',
             '请用三行回答：1) 失败类别（权限/网络/额度/任务本身写错/其他）；2) 根因判断；3) 建议动作（能自行修复就说明怎么改任务定义，需要人工就明确说要做什么）。不要重试该任务。',
           ].join('\n'),
-          true
+          true,
+          [],
+          null,
+          { model: process.env.DIAG_MODEL || 'gpt-5.6-sol', effort: 'low' }
         );
       } catch (e2) {
         diag = `（诊断也失败了：${String(e2?.message ?? e2).slice(0, 200)}）`;
@@ -677,23 +744,19 @@ ${body}`);
         chatId,
         `⚠️ **定时任务失败**：${job.name ?? job._file}\n\n报错：\`${err.slice(0, 300)}\`\n\n**自诊断**\n${diag}`
       );
+      // 失败时也要清空本任务的回传目录，否则残留文件会搭下一次报告一起发出
+      await flushOutbox(client, outboxDirFor(schedChatId, true), (data) =>
+        client.im.v1.message.create({ params: { receive_id_type: 'chat_id' }, data: { receive_id: chatId, ...data } })
+      ).catch(() => {});
     }
   },
 });
-
-// 桥接实际会调用哪个 codex——本机可能装了多份，版本不同会让模型请求被服务端拒绝，
-// 而桥接自身看着一切正常
-{
-  const cli = checkCliEnvironment();
-  console.log(`[config] codex CLI：${cli.bin} (${cli.version ?? '版本未知'})`);
-  if (cli.problem) console.error(`[config] ⚠️ ${cli.problem}`);
-}
 
 // v1.x 遗留在 outbox 根目录的文件：归拢待处理，不会误发给任何人
 migrateLegacyOutbox(path.join(WORKSPACE_DIR, 'outbox'));
 migrateLegacyOutbox(path.join(GUEST_WORKSPACE_DIR, 'outbox'));
 
-// 附件目录只进不出会一直涨，启动时与每天各清一次
+// 附件目录只进不出会一直涨（实测累积到 24MB），启动时与每天各清一次
 cleanIncoming(WORKSPACE_DIR);
 cleanIncoming(GUEST_WORKSPACE_DIR);
 setInterval(() => {
@@ -703,4 +766,63 @@ setInterval(() => {
 
 console.log('启动飞书长连接…');
 wsClient.start({ eventDispatcher });
-announceStartup();
+
+// 飞书 scope 自检：register 创建的应用是零权限，文档/多维表格工具会静默失效。
+// 只读查询，失败不影响启动；结果并入启动通知，让 owner 在手机上就看到该去后台开哪些权限。
+let scopeProblem = null;
+async function scopeSelfCheck() {
+  if (process.env.FEISHU_TOOLS === 'false') return;
+  try {
+    const granted = await fetchGrantedScopes({ appId: APP_ID, appSecret: APP_SECRET, domain: process.env.FEISHU_DOMAIN });
+    const result = evaluateScopes(granted);
+    const report = formatScopeReport(result);
+    (result.ok ? console.log : console.error)(report);
+    if (!result.ok) {
+      scopeProblem =
+        `飞书工具有 ${result.unavailable.length} 个不可用（${result.unavailable.map((u) => u.tool).join('、')}）。` +
+        `请到开发者后台「权限管理 → 批量导入」开通：${result.missingScopes.join(' ')}，发布版本后重启。`;
+    }
+  } catch (e) {
+    console.error('[scope] 自检失败（不影响启动）：', e?.message ?? e);
+  }
+}
+
+// 启动时打印真正生效的配置：dotenv 不会覆盖已存在的环境变量，
+// 若在 shell 里 export 过 CODEX_MODEL/CODEX_REASONING_EFFORT 再手动启动，.env 会被静默忽略
+{
+  const cfg = getRuntimeConfig();
+  const shadowed = ['CODEX_MODEL', 'CODEX_REASONING_EFFORT', 'GUEST_TOOLS', 'OWNER_OPEN_ID']
+    .filter((k) => {
+      try {
+        const line = fs.readFileSync(path.resolve(process.cwd(), '.env'), 'utf8')
+          .split('\n').find((l) => l.startsWith(`${k}=`));
+        const inFile = line ? line.slice(k.length + 1).replace(/\s+#.*$/, '').trim() : null;
+        return inFile && process.env[k] && process.env[k] !== inFile;
+      } catch { return false; }
+    });
+  console.log(`[config] 生效配置：模型=${cfg.model || 'CLI 默认'} 思考档=${cfg.effort || 'CLI 默认'}` +
+    (cfg.execModel ? ` 执行模型=${cfg.execModel} 执行思考档=${cfg.execEffort || cfg.effort || 'CLI 默认'}` : ' 执行模型=（未分工）'));
+  // 桥接实际会调用哪个 codex、版本够不够跑当前模型——本机可能装了多份，
+  // PATH 里靠前的那份才生效，这正是 2026-09-02 每条消息报 400 的原因
+  const cli = checkCliEnvironment(cfg.model);
+  console.log(`[config] Codex CLI：${cli.bin} (${cli.version ?? '版本未知'})`);
+  if (cli.problem) {
+    console.error(`[config] ⚠️ ${cli.problem}`);
+    cliProblem = cli.problem; // 启动通知里一并告知 owner
+  }
+  // 执行模型也要过一遍版本要求，否则「执行」那一轮才报错
+  if (cfg.execModel) {
+    const cliExec = checkCliEnvironment(cfg.execModel);
+    if (cliExec.problem) {
+      console.error(`[config] ⚠️ 执行模型：${cliExec.problem}`);
+      cliProblem = [cliProblem, `执行模型：${cliExec.problem}`].filter(Boolean).join('\n');
+    }
+  }
+  if (shadowed.length) {
+    console.error(`[config] ⚠️ 以下变量被 shell 环境覆盖，.env 里的值未生效：${shadowed.join(', ')}`);
+  }
+}
+
+// 启动通知放在全部自检之后：此前 announceStartup() 在 config 块之前调用，
+// cliProblem 在发通知那一刻永远是 null，「启动自检发现问题」那段文案从未真正发出过
+scopeSelfCheck().finally(() => announceStartup());
