@@ -12,13 +12,13 @@
 // 每个 MCP 工具可接受的 scope（任一开通即可用）。名字取自 mcp-feishu.js 里的工具名。
 export const TOOL_REQUIREMENTS = [
   { tool: 'doc_read', anyOf: ['docx:document:readonly', 'docx:document'] },
-  { tool: 'doc_append', anyOf: ['docx:document'] },
-  { tool: 'wiki 链接解析', anyOf: ['wiki:wiki:readonly', 'wiki:wiki'] },
-  { tool: 'bitable_tables', anyOf: ['bitable:app:readonly', 'bitable:app'] },
-  { tool: 'bitable_fields', anyOf: ['bitable:app:readonly', 'bitable:app'] },
-  { tool: 'bitable_records', anyOf: ['bitable:app:readonly', 'bitable:app'] },
-  { tool: 'bitable_create_record', anyOf: ['bitable:app'] },
-  { tool: 'bitable_update_record', anyOf: ['bitable:app'] },
+  { tool: 'doc_append', anyOf: ['docx:document:write_only', 'docx:document'] },
+  { tool: 'wiki 链接解析', anyOf: ['wiki:node:read', 'wiki:wiki:readonly', 'wiki:wiki'] },
+  { tool: 'bitable_tables', anyOf: ['base:table:read', 'bitable:app:readonly', 'bitable:app'] },
+  { tool: 'bitable_fields', anyOf: ['base:field:read', 'bitable:app:readonly', 'bitable:app'] },
+  { tool: 'bitable_records', anyOf: ['base:record:read', 'bitable:app:readonly', 'bitable:app'] },
+  { tool: 'bitable_create_record', anyOf: ['base:record:create', 'bitable:app'] },
+  { tool: 'bitable_update_record', anyOf: ['base:record:update', 'bitable:app'] },
   { tool: 'sheet_read', anyOf: ['sheets:spreadsheet:readonly', 'sheets:spreadsheet:read', 'sheets:spreadsheet'] },
   { tool: 'sheet_write', anyOf: ['sheets:spreadsheet:write_only', 'sheets:spreadsheet'] },
 ];

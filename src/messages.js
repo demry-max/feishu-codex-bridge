@@ -5,6 +5,76 @@ import crypto from 'node:crypto';
 import { promptFileName, diskFileName } from './file-names.js';
 
 const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
+const DOCX_TEXT_LIMIT = 100_000;
+
+function execFileText(command, args) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error(`${command} 失败: ${String(stderr || error.message).slice(-300)}`));
+          return;
+        }
+        resolve(String(stdout));
+      }
+    );
+  });
+}
+
+function decodeXmlEntities(text) {
+  return text.replace(
+    /&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi,
+    (entity, decimal, hex, named) => {
+      const codePoint = decimal ? Number(decimal) : hex ? Number.parseInt(hex, 16) : null;
+      if (codePoint !== null) {
+        return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
+          ? String.fromCodePoint(codePoint)
+          : entity;
+      }
+      return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[named.toLowerCase()] ?? entity;
+    }
+  );
+}
+
+export function docxXmlToText(xml) {
+  return decodeXmlEntities(
+    String(xml)
+      .replace(/<w:tab\b[^>]*\/?\s*>/gi, '\t')
+      .replace(/<w:(?:br|cr)\b[^>]*\/?\s*>/gi, '\n')
+      .replace(/<\/w:p>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  )
+    .replace(/\r/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export async function extractDocxText(filePath) {
+  const errors = [];
+  try {
+    const xml = await execFileText('unzip', ['-p', filePath, 'word/document.xml']);
+    const text = docxXmlToText(xml);
+    if (text) return text.slice(0, DOCX_TEXT_LIMIT);
+  } catch (error) {
+    errors.push(error.message);
+  }
+
+  // macOS fallback. execFile passes the path as an argument, so filenames cannot inject shell code.
+  try {
+    const text = (await execFileText('textutil', ['-convert', 'txt', '-stdout', filePath])).trim();
+    if (text) return text.slice(0, DOCX_TEXT_LIMIT);
+  } catch (error) {
+    errors.push(error.message);
+  }
+
+  throw new Error(errors.join('; ') || 'DOCX 正文为空');
+}
+
+
 
 function toPcm16k(src) {
   const dest = src.replace(/\.\w+$/, '') + '.pcm';
@@ -402,6 +472,19 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
       const p = await download(
         client, message.message_id, content.file_key, 'file', incomingDir, name
       );
+      if (/\.docx$/i.test(name)) {
+        try {
+          const extracted = await extractDocxText(p);
+          return withQuote({
+            prompt: [
+              '用户发来 Word 文件，桥接层已提取正文。请根据正文直接回答，不需要重复提取或请求用户运行命令。',
+              fenceUntrusted('发送方提供的文件名', shownName),
+              fenceUntrusted('DOCX 正文', extracted),
+            ].join('\n\n'),
+            attachments: [p],
+          });
+        } catch (error) { console.error('[docx-extract]', error?.message ?? error); }
+      }
       return withQuote({
         prompt: `用户发来一个文件，已保存为 ${rel(p)}。\n\n${fenceUntrusted(
           '发送方提供的文件名',
