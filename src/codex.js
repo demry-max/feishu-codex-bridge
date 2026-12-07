@@ -6,6 +6,10 @@ import { loadSessions, saveSessions } from './store.js';
 import { readCodexContext } from './codex-context.js';
 import { ensureOwnerWorkspace } from './workspace.js';
 import { patchEnvFile } from './env-file.js';
+import { codexTurn, assertMigrationConfig } from './migration-policy.js';
+import { createToolRecorder } from './tool-audit.js';
+import { auditCodexEvent } from './codex-tool-audit.js';
+import { DATA_DIR } from './store.js';
 export { routeTurn, DEFAULT_EXEC_TRIGGERS } from './lanes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -145,7 +149,7 @@ const CODEX_APPROVAL_POLICY = process.env.CODEX_APPROVAL_POLICY || 'never';
 const CODEX_IGNORE_EXEC_RULES = !/^(0|false|no)$/i.test(
   process.env.CODEX_IGNORE_EXEC_RULES || 'true'
 );
-const FEISHU_TOOLS = process.env.FEISHU_TOOLS !== 'false';
+const FEISHU_TOOLS = process.env.FEISHU_TOOLS !== 'false'; // Preserve target's existing owner-only MCP semantics.
 const MEMORY_INDEX_MAX_CHARS = 16_000;
 
 const sessions = loadSessions(); // { [chatId]: threadId }
@@ -393,6 +397,13 @@ export function cancelRun(chatId) {
   }
   running.delete(chatId);
   return true;
+}
+
+export function getSessionId(chatId) { return sessions[chatId] ?? null; }
+export function restoreSession(chatId, sid) {
+  resetSession(chatId);
+  if (typeof sid === 'string' && sid) { sessions[chatId] = sid; saveSessions(sessions); return true; }
+  return false;
 }
 
 function syncSkills() {
@@ -722,6 +733,7 @@ export function buildCodexArgs(sid, isOwner = false, attachments = [], runtime =
 }
 
 export function buildCodexInvocation(chatId, isOwner = false, attachments = [], opts = {}) {
+  if (opts.turn) isOwner = opts.turn.workspace === 'owner' && opts.turn.isOwner === true && isOwner === true;
   const wantExec = opts.lane === 'exec'
     || (opts.lane === undefined && String(chatId).startsWith('sched:'));
   const lane = wantExec && CODEX_EXEC_MODEL ? 'exec' : 'chat';
@@ -742,11 +754,16 @@ function runCodexOnce(
   onProgress = null,
   opts = {}
 ) {
+  assertMigrationConfig();
+  const turn = codexTurn(chatId, isOwner, opts);
+  isOwner = turn.workspace === 'owner' && isOwner === true;
+  const recorder = createToolRecorder({ profile: 'audit', kind: 'chat', workspace: workspaceFor(isOwner),
+    file: path.join(DATA_DIR, 'tool-audit.jsonl'), onToolEvent: opts.onToolEvent });
   if (isOwner) syncSkills(); // 访客工作区没有技能目录，也不该有
   const { args, cwd, model, effort, lane } = buildCodexInvocation(chatId, isOwner, attachments, opts);
   const resumedSid = opts.resumeId ?? sessions[chatId];
   const startedGeneration = resetGeneration.get(chatId) ?? 0;
-  const validSession = () => !isEphemeral(chatId)
+  const validSession = () => opts.persistSession !== false && !isEphemeral(chatId)
     && (resetGeneration.get(chatId) ?? 0) === startedGeneration;
   fs.mkdirSync(outboxDirFor(chatId, isOwner), { recursive: true });
 
@@ -764,6 +781,7 @@ function runCodexOnce(
     const inspectLine = (line) => {
       try {
         const event = JSON.parse(line);
+        auditCodexEvent(event, recorder);
         if (/^item\.(started|updated|completed)$/.test(event.type)) producedOutput = true;
         if (event.type === 'turn.completed') turnCompleted = true;
         // turn.completed.usage sums tokens across tool rounds. It cannot measure
@@ -781,6 +799,7 @@ function runCodexOnce(
       if (settled) return;
       settled = true;
       if (running.get(chatId) === child) running.delete(chatId);
+      recorder.flush();
       error.producedOutput = producedOutput;
       reject(error);
     };
@@ -865,6 +884,7 @@ function runCodexOnce(
           memoryFlushed.delete(chatId);
         }
       }
+      recorder.flush();
       settled = true;
       resolve(out.answer || String(stdout).trim());
     });

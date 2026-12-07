@@ -2,78 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import { promptFileName, diskFileName } from './file-names.js';
 
 const FFMPEG = process.env.FFMPEG_BIN || 'ffmpeg';
-const DOCX_TEXT_LIMIT = 100_000;
-
-function execFileText(command, args) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      command,
-      args,
-      { encoding: 'utf8', timeout: 15_000, maxBuffer: 4 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(`${command} 失败: ${String(stderr || error.message).slice(-300)}`));
-          return;
-        }
-        resolve(String(stdout));
-      }
-    );
-  });
-}
-
-function decodeXmlEntities(text) {
-  return text.replace(
-    /&(?:#(\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos));/gi,
-    (entity, decimal, hex, named) => {
-      const codePoint = decimal ? Number(decimal) : hex ? Number.parseInt(hex, 16) : null;
-      if (codePoint !== null) {
-        return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
-          ? String.fromCodePoint(codePoint)
-          : entity;
-      }
-      return { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" }[named.toLowerCase()] ?? entity;
-    }
-  );
-}
-
-export function docxXmlToText(xml) {
-  return decodeXmlEntities(
-    String(xml)
-      .replace(/<w:tab\b[^>]*\/?\s*>/gi, '\t')
-      .replace(/<w:(?:br|cr)\b[^>]*\/?\s*>/gi, '\n')
-      .replace(/<\/w:p>/gi, '\n')
-      .replace(/<[^>]+>/g, '')
-  )
-    .replace(/\r/g, '')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
-
-export async function extractDocxText(filePath) {
-  const errors = [];
-  try {
-    const xml = await execFileText('unzip', ['-p', filePath, 'word/document.xml']);
-    const text = docxXmlToText(xml);
-    if (text) return text.slice(0, DOCX_TEXT_LIMIT);
-  } catch (error) {
-    errors.push(error.message);
-  }
-
-  // macOS fallback. execFile passes the path as an argument, so filenames cannot inject shell code.
-  try {
-    const text = (await execFileText('textutil', ['-convert', 'txt', '-stdout', filePath])).trim();
-    if (text) return text.slice(0, DOCX_TEXT_LIMIT);
-  } catch (error) {
-    errors.push(error.message);
-  }
-
-  throw new Error(errors.join('; ') || 'DOCX 正文为空');
-}
-
-
 
 function toPcm16k(src) {
   const dest = src.replace(/\.\w+$/, '') + '.pcm';
@@ -133,6 +64,42 @@ async function withRetry(label, fn, attempts = 2) {
 }
 
 /**
+ * 把文本里的本机绝对路径换成固定占位 <本机路径>：POSIX（/…）、~/…、Windows 盘符路径、file:// 写法，
+ * 含单 / 双引号、反引号、中文引号「」“” 括起的（可含空格 / 中文）。网址（https://…）、错误码、不含路径的文本逐字不变。
+ *
+ * 不带引号的裸路径至少要两段（/a/b、~/a、盘符）：单独一段的 /logout、/new 是斜杠命令，不当路径
+ * （代价：单独的 /tmp 这类根目录片段不替换，它们不含用户信息）。引号括起的照旧一段就算。
+ * 以测试为准、不追求穷尽；紧跟在路径后面的中文会被一并吞掉（过度替换，宁可多去不漏）。
+ */
+export const LOCAL_PATH_PLACEHOLDER = '<本机路径>';
+const PATH_END = `\\s'"\`)\\]},;，；）`; // 裸路径到空白或这些收尾符为止
+export function stripLocalPaths(text) {
+  let out = String(text ?? '');
+  // 引号括起的路径：引号内可含空格 / 中文；只在引号内以 / ~/ 或盘符开头时才算路径
+  out = out.replace(/(['"`])((?:~\/|\/|[A-Za-z]:[\\/])[^'"`\n]*)\1/g, `$1${LOCAL_PATH_PLACEHOLDER}$1`);
+  // 中文引号括起的
+  out = out.replace(/([「“])((?:~\/|\/|[A-Za-z]:[\\/])[^」”\n]*)([」”])/g, `$1${LOCAL_PATH_PLACEHOLDER}$3`);
+  // file:// 写法
+  out = out.replace(new RegExp(`file:\\/\\/(?:localhost)?\\/[^${PATH_END}]*`, 'g'), LOCAL_PATH_PLACEHOLDER);
+  // 只有开引号、到行尾都没有闭引号（输出被截断时会出现）：开引号后至少两段才算
+  out = out.replace(/(['"`])((?:~\/|\/[^\s'"`\/]+\/|[A-Za-z]:[\\/])[^'"`\n]*)$/gm, `$1${LOCAL_PATH_PLACEHOLDER}`);
+  // 裸路径：前面是行首 / 空白 / 括号 / 冒号 / 中文等（不是 URL 里的 // 或词中的 /），一直到空白或常见收尾符
+  out = out.replace(
+    new RegExp(`(^|[\\s(\\[{,;=:：（\\u3000-\\u303f\\u4e00-\\u9fff\\uff00-\\uffef])((?:~\\/|\\/(?!\\/)[^${PATH_END}\\/]+\\/|[A-Za-z]:[\\\\/])[^${PATH_END}]*)`, 'g'),
+    (m, pre, p) => {
+      if (pre === ':' && /^\/\//.test(p)) return m;
+      return `${pre}${LOCAL_PATH_PLACEHOLDER}`;
+    }
+  );
+  // 被截断后不以 / 开头的路径尾段（如 ffmpeg stderr 只取尾部）：三段以上、紧跟一个前面没有配对的引号
+  out = out.replace(/(^|\s)([^\s'"`\/]+(?:\/[^\s'"`\/]+){2,})(['"`])/g, (m, pre, p, q, off, all) => {
+    const before = all.slice(0, off + pre.length);
+    return (before.split(q).length - 1) % 2 === 0 ? `${pre}${LOCAL_PATH_PLACEHOLDER}${q}` : m;
+  });
+  return out;
+}
+
+/**
  * 从错误里提取「人能看懂且能据此行动」的描述。
  * 飞书 SDK 的 AxiosError 常常 message 为空，直接 ?? 出来是一片空白——
  * 用户看到的就是「处理该消息失败：」后面什么都没有。
@@ -147,18 +114,18 @@ export function describeError(e) {
   if (isTransientNetworkError(e)) {
     return {
       kind: 'network',
-      text: `网络暂时不可达（${code || msg || '连接失败'}）`,
+      text: stripLocalPaths(`网络暂时不可达（${code || msg || '连接失败'}）`),
       hint: '这通常是临时的，请重发一次。',
     };
   }
   if (apiCode || status === 403 || status === 401) {
     return {
       kind: 'permission',
-      text: `飞书接口返回错误${apiCode ? ` ${apiCode}` : ''}${apiMsg ? `：${apiMsg}` : status ? `（HTTP ${status}）` : ''}`,
+      text: stripLocalPaths(`飞书接口返回错误${apiCode ? ` ${apiCode}` : ''}${apiMsg ? `：${apiMsg}` : status ? `（HTTP ${status}）` : ''}`),
       hint: '若是图片/文件，请确认应用已开通 im:resource 权限并发布版本。',
     };
   }
-  return { kind: 'unknown', text: msg || code || String(e).slice(0, 200) || '未知错误', hint: '' };
+  return { kind: 'unknown', text: stripLocalPaths(msg || code || String(e).slice(0, 200) || '未知错误'), hint: '' };
 }
 
 function safeParse(json) {
@@ -177,7 +144,7 @@ function safeParse(json) {
  * 这类高权工具。围栏不是万能的，但把「数据」和「指令」显式分开能挡掉绝大多数顺手注入。
  * 围栏用随机结束标记，防止内容里自带闭合标记来逃逸。
  */
-function fenceUntrusted(label, body) {
+export function fenceUntrusted(label, body) {
   // CSPRNG：Math.random 可预测，且 nonce 会随回显泄漏给攻击者
   const nonce = crypto.randomBytes(8).toString('hex');
   // 清掉正文里一切仿造的围栏标记（不只是本次 nonce），否则可以伪造闭合整段逃逸
@@ -222,13 +189,91 @@ export function cleanIncoming(workspaceDir) {
   return removed;
 }
 
-function stripMentions(text) {
-  return (text ?? '').replace(/@_user_\d+/g, '').trim();
+// BRIDGE-MISC-1：群消息里除机器人之外的 @ 保留成 @姓名（以前整个抹掉，模型不知道提到了谁）。
+// 姓名是发送者这句话的一部分，沿用文件名的单行清洗（promptFileName），再截 64 字；不额外加围栏。
+const MENTION_NAME_MAX = 64;
+function mentionName(name) {
+  const clean = [...promptFileName(name)].slice(0, MENTION_NAME_MAX).join('').trim();
+  return `@${clean || '某人'}`;
 }
+
+const mentionOpenId = (m) => m?.id?.open_id ?? (typeof m?.id === 'string' ? m.id : null);
+
+/** 没有 mentions 或认不出机器人是哪个时，退回「全部删掉」：宁可不带名字，也不把机器人名字留在命令前面 */
+function stripMentions(text, mentions = null, botId = null) {
+  const list = Array.isArray(mentions) ? mentions : [];
+  if (!list.length || !botId) return (text ?? '').replace(/@_user_\d+/g, '').trim();
+  const byKey = new Map(list.filter((m) => m?.key).map((m) => [m.key, m]));
+  return (text ?? '')
+    .replace(/@_user_\d+/g, (key) => {
+      const m = byKey.get(key);
+      if (m && mentionOpenId(m) === botId) return '';
+      return mentionName(m?.name);
+    })
+    .trim();
+}
+
+// 机器人自身 open_id：按 client 缓存，成功后到进程结束；并发查询共享同一次请求。
+// buildPrompt 一侧（botIdFor）失败后 60 秒内不再查；index.js 的群消息入口（entry 模式）无视这个闸、立即查
+// （BRIDGE-INBOUND-1：入口取不到 id 时群消息整条被丢，不能再等 60 秒）。两侧共用这一份查询与缓存。
+// 查询本身对网络类失败有界重试（再试 2 次，间隔 1s / 3s）；非网络类失败不重试。
+const BOT_ID_RETRY_MS = 60_000;
+// 单次请求上限：SDK 的 HTTP 请求默认没有超时，挂住的请求会让共用同一份在途查询的所有群 @ 一直等到重启。
+// 到时当作网络类失败（code ETIMEDOUT），交给 withRetry 再试；挂住的原请求取消不了，放着不管，只清自己的计时器。
+// 最坏总等待 ≈ 3 次 × 3 s 上限 + 退避 1 s + 3 s = 13 s。
+const BOT_ID_REQUEST_TIMEOUT_MS = 3000;
+const requestWithTimeout = (client) => new Promise((resolve, reject) => {
+  const timer = setTimeout(
+    () => reject(Object.assign(new Error(`请求机器人信息超过 ${BOT_ID_REQUEST_TIMEOUT_MS} ms 没有返回`), { code: 'ETIMEDOUT' })),
+    BOT_ID_REQUEST_TIMEOUT_MS,
+  );
+  let p;
+  try { p = Promise.resolve(client.request({ method: 'GET', url: '/open-apis/bot/v3/info' })); } catch (e) { p = Promise.reject(e); }
+  p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+});
+const botIdState = new WeakMap();
+const botIdStateOf = (client) => {
+  let st = botIdState.get(client);
+  if (!st) { st = { id: null, retryAt: 0, pending: null, failures: 0 }; botIdState.set(client, st); }
+  return st;
+};
+/** 连续查询失败的次数（成功清零）；入口写日志用 */
+export const botIdFailureCount = (client) => (client && typeof client === 'object' ? botIdState.get(client)?.failures ?? 0 : 0);
+export async function lookupBotOpenId(client, { entry = false } = {}) {
+  if (typeof client?.request !== 'function') return null;
+  const st = botIdStateOf(client);
+  if (st.id) return st.id;
+  if (st.pending) return st.pending;
+  if (!entry && Date.now() < st.retryAt) return null;
+  st.pending = (async () => {
+    // 先让出一次：client.request 同步抛错时，finally 也要等到 st.pending 赋值之后才跑，
+    // 否则已完成的 promise 会被写回 st.pending，之后的重试永远 return 它。
+    await null;
+    try {
+      const res = await withRetry('bot', () => requestWithTimeout(client));
+      st.id = res?.bot?.open_id ?? null;
+      if (!st.id) throw new Error('接口没有返回 bot.open_id');
+      st.failures = 0;
+      console.log(`[bot] open_id 已取到（…${String(st.id).slice(-6)}）`);
+    } catch (e) {
+      st.retryAt = Date.now() + BOT_ID_RETRY_MS;
+      st.failures += 1;
+      // 入口模式发起的失败由 index.js 打一行（带「连续第 N 次」）；这里只管 buildPrompt 一侧发起的，同一次失败只一行
+      if (!entry) console.error('[bot] 获取机器人 open_id 失败，按不保留 @ 人名处理:', e?.message ?? e);
+    } finally {
+      st.pending = null;
+    }
+    return st.id;
+  })();
+  return st.pending;
+}
+
+/** 只在这条消息带 mentions 时才查 */
+const botIdFor = (client, message) => (message?.mentions?.length ? lookupBotOpenId(client) : null);
 
 async function download(client, messageId, fileKey, type, incomingDir, fileName) {
   fs.mkdirSync(incomingDir, { recursive: true });
-  const dest = path.join(incomingDir, path.basename(fileName));
+  const dest = path.join(incomingDir, diskFileName(fileName, `${fileKey}.bin`)); // BRIDGE-PUB-1：落盘名单行、无路径分隔符
   return withRetry('download', async () => {
     const res = await client.im.v1.messageResource.get({
       path: { message_id: messageId, file_key: fileKey },
@@ -240,8 +285,10 @@ async function download(client, messageId, fileKey, type, incomingDir, fileName)
 }
 
 // 从 post 富文本节点树提取文字与图片 key
-function walkPost(content) {
+function walkPost(content, mentions = null, botId = null) {
   const texts = [];
+  const list = Array.isArray(mentions) ? mentions : [];
+  const botKey = botId ? list.find((m) => mentionOpenId(m) === botId)?.key : null;
   const imageKeys = [];
   const rows = Array.isArray(content?.content) ? content.content : [];
   for (const row of rows) {
@@ -250,7 +297,13 @@ function walkPost(content) {
       if (node.tag === 'text') line.push(node.text ?? '');
       else if (node.tag === 'a') line.push(`${node.text ?? ''}(${node.href ?? ''})`);
       else if (node.tag === 'img') imageKeys.push(node.image_key);
-      else if (node.tag === 'at') line.push('');
+      else if (node.tag === 'at') {
+        if (!botId || node.user_id === botId || (botKey && node.user_id === botKey)) line.push('');
+        else {
+          const fromMentions = list.find((m) => m?.key && m.key === node.user_id)?.name;
+          line.push(mentionName(node.user_name || fromMentions));
+        }
+      }
     }
     if (line.length) texts.push(line.join(''));
   }
@@ -258,8 +311,8 @@ function walkPost(content) {
 }
 
 /**
- * 把一条飞书消息转成给 Codex 的提示词。
- * 返回 { prompt, attachments }；attachments 非空时需要给 Codex 开 Read(./incoming/**) 权限。
+ * 把一条飞书消息转成给 Claude 的提示词。
+ * 返回 { prompt, attachments }；attachments 非空时需要给 Claude 开 Read(./incoming/**) 权限。
  */
 /**
  * 拉取被引用（回复）的那条消息，作为上下文一并交给模型。
@@ -327,14 +380,17 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
 
   switch (type) {
     case 'text':
-      return withQuote({ prompt: stripMentions(content.text), attachments: [] });
+      return withQuote({
+        prompt: stripMentions(content.text, message.mentions, await botIdFor(client, message)),
+        attachments: [],
+      });
 
     case 'image': {
       const p = await download(
         client, message.message_id, content.image_key, 'image', incomingDir, `${content.image_key}.png`
       );
       return withQuote({
-        prompt: `用户发来一张图片，已保存为 ${rel(p)}。请用 可用的文件/图像读取工具查看图片内容，然后回应用户。`,
+        prompt: `用户发来一张图片，已保存为 ${rel(p)}。请用 Read 工具查看图片内容，然后回应用户。`,
         attachments: [p],
       });
     }
@@ -342,41 +398,30 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
     case 'file': {
       const name = content.file_name || `${content.file_key}.bin`;
       // 文件名由发送方任意指定，可能被塞进换行+伪指令来撑破提示词结构
-      const shownName = name.replace(/[\r\n]+/g, ' ').slice(0, 200);
+      const shownName = promptFileName(name);
       const p = await download(
         client, message.message_id, content.file_key, 'file', incomingDir, name
       );
-      if (/\.docx$/i.test(name)) {
-        try {
-          const extracted = await extractDocxText(p);
-          return withQuote({
-            prompt: [
-              '用户发来 Word 文件，桥接层已提取正文。请根据正文直接回答，不需要重复提取或请求用户运行命令。',
-              fenceUntrusted('发送方提供的文件名', shownName),
-              fenceUntrusted('DOCX 正文', extracted),
-            ].join('\n\n'),
-            attachments: [p],
-          });
-        } catch (error) { console.error('[docx-extract]', error?.message ?? error); }
-      }
       return withQuote({
         prompt: `用户发来一个文件，已保存为 ${rel(p)}。\n\n${fenceUntrusted(
           '发送方提供的文件名',
           shownName
-        )}\n\n请用 可用的文件/图像读取工具查看文件内容，然后回应用户。`,
+        )}\n\n请用 Read 工具查看文件内容，然后回应用户。`,
         attachments: [p],
       });
     }
 
     case 'post': {
-      const { text, imageKeys } = walkPost(content);
+      const { text, imageKeys } = walkPost(content, message.mentions, await botIdFor(client, message));
       const attachments = [];
+      let lastImgErr = null;
       for (const key of imageKeys) {
         try {
           attachments.push(
             await download(client, message.message_id, key, 'image', incomingDir, `${key}.png`)
           );
         } catch (e) {
+          lastImgErr = e;
           console.error('[post-img]', e?.message ?? e);
         }
       }
@@ -385,7 +430,15 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
       if (attachments.length) {
         prompt += `\n\n（消息附带 ${attachments.length} 张图片，已保存为：${attachments
           .map(rel)
-          .join('、')}。请用 可用的文件/图像读取工具查看后一并回应。）`;
+          .join('、')}。请用 Read 工具查看后一并回应。）`;
+      }
+      // 只有图片、一张都没取到、也没有标题 / 文字 / 引用：以前 prompt 是空串，index.js 直接丢掉不回复
+      if (imageKeys.length && !attachments.length && !prompt.trim() && !quoted) {
+        return {
+          prompt: null,
+          attachments: [],
+          unsupported: `图片没取到（${describeError(lastImgErr).text}），请重发一次。`,
+        };
       }
       return withQuote({ prompt, attachments });
     }
@@ -433,7 +486,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
         return {
           prompt: null,
           attachments: [],
-          unsupported: `语音转写失败：${e?.message ?? e}\n（若是权限问题，请在开发者后台开通 speech_to_text:speech 并发布版本）`,
+          unsupported: `语音转写失败：${stripLocalPaths(e?.message ?? e)}\n（若是权限问题，请在开发者后台开通 speech_to_text:speech 并发布版本）`,
         };
       }
     }
@@ -443,7 +496,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
       return { prompt: null, attachments: [], unsupported: `暂不支持${type === 'media' ? '视频' : '表情包'}消息。` };
 
     default:
-      // 分享卡片/邮件卡片等：把原始 JSON 交给 Codex 理解
+      // 分享卡片/邮件卡片等：把原始 JSON 交给 Claude 理解
       return withQuote({
         prompt: `用户发来一条「${type}」类型的飞书消息。\n\n${fenceUntrusted(
           `飞书 ${type} 消息的原始 JSON`,
