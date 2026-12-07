@@ -14,3 +14,6 @@ bridge.log
 ._*
 .DS_Store
 workspace-guest/
+.tmp/
+.env.*
+!.env.example

@@ -4,7 +4,8 @@
   "description": "Chat with Codex from Feishu/Lark over a persistent WebSocket connection",
   "main": "index.js",
   "scripts": {
-    "test": "node --test",
+    "test": "node --test test/*.test.js",
+    "test:migration": "python3 scripts/verify-migration.py",
     "start": "node src/index.js",
     "register": "node scripts/register.js",
     "doctor": "node scripts/doctor.js",
