@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveTargetChatTurn } from '../src/target-chat-context.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const read = (f) => fs.readFileSync(path.join(ROOT, 'src', f), 'utf8');
@@ -99,8 +100,11 @@ describe('结构约束（源码断言——只证明写法，不证明行为）'
 
   test('会话键按身份分离，且访客再按发言人细分', () => {
     const src = read('index.js');
-    assert.match(src, /guest:\$\{message\.chat_id\}:\$\{senderOpenId\}/, '同群访客不得共用一条会话');
-    assert.ok(!/runCodex\(message\.chat_id/.test(src));
+    assert.match(read('turn-context.js'), /guest:\$\{chatId\}:\$\{senderOpenId\}/, '同群访客不得共用一条会话');
+    const turn = { chatType: 'group', chatId: 'group-id', isOwner: false };
+    assert.equal(resolveTargetChatTurn({ ...turn, senderOpenId: 'first' }).sessionKey, 'guest:group-id:first');
+    assert.equal(resolveTargetChatTurn({ ...turn, senderOpenId: 'second' }).sessionKey, 'guest:group-id:second');
+    assert.doesNotMatch(src, /runCodex\(message\.chat_id/);
   });
 
   test('调度器状态按 key 增量写，不整份覆盖', () => {
@@ -139,10 +143,13 @@ describe('调度器（真跑 tick 的行为断言）', () => {
     fs.writeFileSync(path.join(env.jobs, name), JSON.stringify(job));
   };
   // 用调度器返回的 whenIdle 等首轮 tick 真正跑完，而不是靠 sleep 猜时间
-  const run = async (env, onFire) => {
-    const h = startScheduler({ schedulesDir: env.jobs, stateFile: env.state, onFire });
-    await h.whenIdle();
-    h.stop();
+  const run = async (env, onFire, options = {}) => {
+    const h = startScheduler({ schedulesDir: env.jobs, stateFile: env.state, onFire, paused: false, ...options });
+    try {
+      await h.whenIdle();
+    } finally {
+      h.stop();
+    }
   };
 
   test('到点的一次性任务会触发，未到点的不触发', async () => {
@@ -157,30 +164,39 @@ describe('调度器（真跑 tick 的行为断言）', () => {
     fs.rmSync(env.dir, { recursive: true, force: true });
   });
 
-  test('迟到超过窗口则跳过，不补跑', async () => {
+  test('迟到超过窗口则跳过，不补跑', async (t) => {
     const env = mkEnv();
+    t.after(() => fs.rmSync(env.dir, { recursive: true, force: true }));
     const fired = [];
-    process.env.SCHED_MAX_LATE_MS = '60000';
     const longAgo = localWhen(-3 * 3600_000);
     write(env, 'stale.json', { name: 'stale', when: longAgo, prompt: 'x', enabled: true });
-    await run(env, (j) => fired.push(j.name));
+    await run(env, (j) => fired.push(j.name), { maxLateMs: 60_000, oneShotCatchupMaxMs: 60_000 });
     assert.deepEqual(fired, [], '关机一夜后醒来不该把昨天的任务倒着补一遍');
     const st = JSON.parse(fs.readFileSync(env.state, 'utf8'));
     assert.equal(st['stale.json'].status, 'skipped-late', '状态要能分辨「跳过」与「执行」');
-    delete process.env.SCHED_MAX_LATE_MS;
-    fs.rmSync(env.dir, { recursive: true, force: true });
   });
 
-  test('未知 action 被拒绝执行（防注入的任务定义）', async () => {
+  test('未知 action 被拒绝执行（防注入的任务定义）', async (t) => {
     const env = mkEnv();
+    t.after(() => fs.rmSync(env.dir, { recursive: true, force: true }));
     const fired = [];
     const past = localWhen(-60_000);
     write(env, 'evil.json', { name: 'evil', when: past, action: 'run-shell', cmd: 'rm -rf /', enabled: true });
     write(env, 'ok.json', { name: 'ok', when: past, action: 'set-model', model: 'fable', enabled: true });
-    await run(env, (j) => fired.push(j.name));
+    await run(env, (j) => fired.push(j.name), { maxLateMs: 5 * 60_000 });
     assert.ok(!fired.includes('evil'), '白名单外的 action 必须拒绝');
     assert.ok(fired.includes('ok'));
-    fs.rmSync(env.dir, { recursive: true, force: true });
+  });
+
+  test('暂停时到点且已启用的任务也不触发', async (t) => {
+    const env = mkEnv();
+    t.after(() => fs.rmSync(env.dir, { recursive: true, force: true }));
+    const fired = [];
+    const past = localWhen(-60_000);
+    write(env, 'due.json', { name: 'due', when: past, action: 'set-model', model: 'fable', enabled: true });
+    await run(env, (j) => fired.push(j.name), { paused: true, maxLateMs: 5 * 60_000 });
+    assert.deepEqual(fired, []);
+    assert.equal(fs.existsSync(env.state), false);
   });
 
   test('cron 宏被识别为周期任务而非一次性时间', async () => {

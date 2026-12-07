@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MigrationBlocked } from '../src/migration-policy.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-runtime-test-'));
 process.env.CODEX_HOME = path.join(root, 'codex-home');
@@ -14,7 +15,10 @@ process.env.CODEX_IDLE_TIMEOUT_MS = '1500';
 process.env.CODEX_MAX_RUNTIME_MS = '5000';
 process.env.CODEX_MAX_RETRIES = '1';
 process.env.CODEX_BIN = path.join(root, 'fake-codex');
+const cliCalls = path.join(root, 'cli-calls');
+fs.writeFileSync(cliCalls, '');
 fs.writeFileSync(process.env.CODEX_BIN, `#!${process.execPath}
+require('node:fs').appendFileSync(${JSON.stringify(cliCalls)}, 'started\\n');
 let input = '';
 process.stdin.on('data', d => input += d);
 process.stdin.on('end', () => {
@@ -64,8 +68,19 @@ test('tool-heavy aggregate usage persists thread and progress without triggering
   assert.equal(JSON.parse(fs.readFileSync(path.join(process.env.DATA_DIR, 'sessions.json'))).normal, 'fixture-thread');
 });
 
-test('scheduled turns never persist sessions', async () => {
-  await r.runCodex('sched:weekly', 'task', true);
+test('scheduled turns are blocked before CLI invocation or session persistence', async () => {
+  const sessionFile = path.join(process.env.DATA_DIR, 'sessions.json');
+  const readSessions = () => fs.existsSync(sessionFile) ? fs.readFileSync(sessionFile) : null;
+  const sessionsBefore = readSessions();
+  const callsBefore = fs.readFileSync(cliCalls);
+  await assert.rejects(r.runCodex('sched:weekly', 'task', true), (error) => {
+    assert.ok(error instanceof MigrationBlocked);
+    assert.equal(error.code, 'CODEX_MIGRATION_BLOCKED');
+    assert.equal(error.capability, '主动任务模型调用');
+    return true;
+  });
+  assert.deepEqual(fs.readFileSync(cliCalls), callsBefore);
+  assert.deepEqual(readSessions(), sessionsBefore);
   assert.equal(r.sessionKeysWithPrefix('sched:').length, 0);
 });
 
@@ -92,15 +107,23 @@ test('cancel during early retry backoff prevents another invocation', async () =
   assert.equal(r.isRunning('retry'), false);
 });
 
-test('runCodex carries lane and task overrides into CLI and injected prompt', async () => {
+test('runCodex carries lane and task overrides into CLI and injected prompt', async (t) => {
   r.setRuntimeConfig({ model: 'astra', effort: 'high', execModel: 'sol', execEffort: 'low' }, { persist: false });
-  const call = JSON.parse(await r.runCodex('sched:inspect', 'INSPECT_CALL', true, ['photo.png'], null, { model: 'terra', effort: 'medium' }));
+  const call = JSON.parse(await r.runCodex('owner-dm', 'INSPECT_CALL', true, ['photo.png'], null, {
+    chatType: 'p2p', lane: 'exec', model: 'terra', effort: 'medium',
+  }));
   assert.ok(call.args.includes('gpt-5.6-terra'));
   assert.ok(call.args.includes('model_reasoning_effort="medium"'));
   assert.ok(call.args.includes('photo.png'));
   assert.match(call.input, /本轮车道：执行/);
   assert.match(call.input, /gpt-5.6-terra/);
   assert.match(call.input, /本轮文件回传目录/);
+  const previousAllowNonOwner = process.env.ALLOW_NON_OWNER;
+  process.env.ALLOW_NON_OWNER = 'true';
+  t.after(() => {
+    if (previousAllowNonOwner === undefined) delete process.env.ALLOW_NON_OWNER;
+    else process.env.ALLOW_NON_OWNER = previousAllowNonOwner;
+  });
   const guest = JSON.parse(await r.runCodex('guest', 'INSPECT_CALL', false));
   assert.equal(guest.cwd, fs.realpathSync(process.env.GUEST_WORKSPACE_DIR));
   assert.ok(guest.args.includes('read-only'));
