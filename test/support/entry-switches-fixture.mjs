@@ -129,6 +129,15 @@ async function verifyProgress({ enabled }) {
   if (enabled) assert.match(patches[1].data.content, /已完成/);
 }
 
+async function verifyModel() {
+  await send('om_model', '/model');
+  const replies = replyBodiesFor('om_model');
+  assert.equal(replies.length, 1);
+  assert.match(replies[0], /\/model astra high/);
+  assert.match(replies[0], /\/model exec sol/);
+  assert.doesNotMatch(replies[0], /fable|sonnet/i);
+}
+
 async function verifyBusy({ queued, cancelled, chatType }) {
   await send('om_first', 'first task', chatType);
   assert.equal(runs.length, 1);
@@ -177,6 +186,11 @@ async function verifyDiagnosis({ model }) {
 }
 
 export async function verify(scenario, expected) {
-  const cases = { progress: verifyProgress, busy: verifyBusy, diagnosis: verifyDiagnosis };
+  const cases = {
+    progress: verifyProgress,
+    model: verifyModel,
+    busy: verifyBusy,
+    diagnosis: verifyDiagnosis,
+  };
   await cases[scenario](expected);
 }

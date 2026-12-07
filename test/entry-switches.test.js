@@ -64,6 +64,14 @@ for (const setting of [undefined, 'false', 'true']) {
   });
 }
 
+test('owner DM /model lists the Codex usage examples', (t) => {
+  runScenario(t, 'model', {}, {});
+});
+
+test('busy owner DM with queue and auto redirect unset', (t) => {
+  runScenario(t, 'busy', { queued: false, cancelled: false, chatType: 'p2p' }, {});
+});
+
 for (const queue of [false, true]) {
   for (const redirect of [false, true]) {
     test(`busy owner DM with queue=${queue} and auto redirect=${redirect}`, (t) => {

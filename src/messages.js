@@ -381,8 +381,8 @@ function walkPost(content, mentions = null, botId = null) {
 }
 
 /**
- * 把一条飞书消息转成给 Claude 的提示词。
- * 返回 { prompt, attachments }；attachments 非空时需要给 Claude 开 Read(./incoming/**) 权限。
+ * 把一条飞书消息转成给 Codex 的提示词。
+ * 返回 { prompt, attachments }；attachments 非空时需要给 Codex 开 Read(./incoming/**) 权限。
  */
 /**
  * 拉取被引用（回复）的那条消息，作为上下文一并交给模型。
@@ -460,7 +460,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
         client, message.message_id, content.image_key, 'image', incomingDir, `${content.image_key}.png`
       );
       return withQuote({
-        prompt: `用户发来一张图片，已保存为 ${rel(p)}。请用 Read 工具查看图片内容，然后回应用户。`,
+        prompt: `用户发来一张图片，已保存为 ${rel(p)}。请用 可用的文件/图像读取工具查看图片内容，然后回应用户。`,
         attachments: [p],
       });
     }
@@ -489,7 +489,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
         prompt: `用户发来一个文件，已保存为 ${rel(p)}。\n\n${fenceUntrusted(
           '发送方提供的文件名',
           shownName
-        )}\n\n请用 Read 工具查看文件内容，然后回应用户。`,
+        )}\n\n请用 可用的文件/图像读取工具查看文件内容，然后回应用户。`,
         attachments: [p],
       });
     }
@@ -513,7 +513,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
       if (attachments.length) {
         prompt += `\n\n（消息附带 ${attachments.length} 张图片，已保存为：${attachments
           .map(rel)
-          .join('、')}。请用 Read 工具查看后一并回应。）`;
+          .join('、')}。请用 可用的文件/图像读取工具查看后一并回应。）`;
       }
       // 只有图片、一张都没取到、也没有标题 / 文字 / 引用：以前 prompt 是空串，index.js 直接丢掉不回复
       if (imageKeys.length && !attachments.length && !prompt.trim() && !quoted) {
@@ -579,7 +579,7 @@ export async function buildPrompt(client, message, workspaceDir, senderOpenId = 
       return { prompt: null, attachments: [], unsupported: `暂不支持${type === 'media' ? '视频' : '表情包'}消息。` };
 
     default:
-      // 分享卡片/邮件卡片等：把原始 JSON 交给 Claude 理解
+      // 分享卡片/邮件卡片等：把原始 JSON 交给 Codex 理解
       return withQuote({
         prompt: `用户发来一条「${type}」类型的飞书消息。\n\n${fenceUntrusted(
           `飞书 ${type} 消息的原始 JSON`,

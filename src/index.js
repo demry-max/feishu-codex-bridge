@@ -439,8 +439,8 @@ async function handleMessage(data, seq = ++arrivalSeq) {
           `**执行模型**：\`${cur.execModel || '（未设，执行也用上面的模型）'}\`` +
             (cur.execModel ? `（思考深度 \`${cur.execEffort || cur.effort || 'CLI 默认'}\`）` : ''),
           '',
-          `用法：\`/model <模型> [思考档]\`，例如 \`/model fable high\``,
-          `执行模型：\`/model exec <模型|off> [思考档]\`，例如 \`/model exec sonnet\``,
+          `用法：\`/model <模型> [思考档]\`，例如 \`/model astra high\``,
+          `执行模型：\`/model exec <模型|off> [思考档]\`，例如 \`/model exec sol\``,
           `可用简称：${Object.keys(MODEL_ALIASES).join(' / ')}（也可写完整模型名）`,
           `思考档：${EFFORT_LEVELS.join(' / ')}`,
         ].join('\n')

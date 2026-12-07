@@ -155,6 +155,29 @@ test('buildPrompt extracts and fences the contents of a downloaded docx', async 
   assert.deepEqual(built.attachments, [attachment]);
 });
 
+for (const { type, content } of [
+  { type: 'image', content: { image_key: 'fixture-image' } },
+  { type: 'file', content: { file_key: 'fixture-file', file_name: 'fixture.txt' } },
+  { type: 'post', content: { content: [[{ tag: 'img', image_key: 'fixture-image' }]] } },
+]) {
+  test(`buildPrompt names an available file or image reader for ${type} attachments`, async (t) => {
+    const dir = scratchDirectory(t);
+    const client = {
+      im: { v1: { messageResource: { get: async () => ({
+        writeFile: async (file) => fs.writeFileSync(file, 'mock attachment'),
+      }) } } },
+    };
+    const built = await messages.buildPrompt(client, {
+      message_id: 'om_fixture',
+      message_type: type,
+      content: JSON.stringify(content),
+    }, dir);
+    assert.equal(built.attachments.length, 1);
+    assert.match(built.prompt, /可用的文件\/图像读取工具/);
+    assert.doesNotMatch(built.prompt, /Read 工具/);
+  });
+}
+
 test('Feishu tool scope requirements equal the target baseline table', () => {
   assert.deepEqual(TOOL_REQUIREMENTS, [
     { tool: 'doc_read', anyOf: ['docx:document:readonly', 'docx:document'] },
