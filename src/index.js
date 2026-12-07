@@ -168,6 +168,9 @@ const inboundGuard = createInboundGuard({ reply, log: console.error });
 // ---- 每个会话串行处理，避免并发 resume 冲突 ----
 const chatQueues = new Map();
 let turnsInFlight = 0; // 刚收到还没排队 + 排队中 + 进行中的对话轮（BRIDGE-VR-1：优雅退出等它们做完）
+const ENABLE_PROGRESS_UPDATES = /^(1|true|yes)$/i.test(process.env.ENABLE_PROGRESS_UPDATES || 'false');
+const AUTO_REDIRECT_WHEN_BUSY = /^(1|true|yes)$/i.test(process.env.AUTO_REDIRECT_WHEN_BUSY || 'false');
+
 function enqueue(chatId, task) {
   turnsInFlight += 1;
   ownerQueue.turnStarted(chatId); // BRIDGE-MQ-1：本会话有一轮在途（含起子进程前、回复收尾时 isRunning 为 false 的窗口）；开关关时空操作
@@ -524,6 +527,11 @@ async function handleMessage(data, seq = ++arrivalSeq) {
     await ownerQueue.offer(sessionKey, spec);
     return;
   }
+  if (AUTO_REDIRECT_WHEN_BUSY && isRunning(sessionKey) && !text.startsWith('/redirect')) {
+    cancelRun(sessionKey);
+    abortRetries(sessionKey);
+    return runTurn(spec);
+  }
   // 任务进行中收到新指令：提示可取消/重定向
   if (isRunning(sessionKey) && !text.startsWith('/redirect')) {
     await reply(message.message_id, '⏳ 上一个任务还在跑。发 **/cancel** 取消，或 **/redirect 你的新要求** 取消并按新要求重来（会话上下文保留）。');
@@ -616,7 +624,9 @@ async function runTurn(spec) {
     }));
     await react(message.message_id, 'OnIt');
     const replyKey = `reply:${message.message_id}`; // 本轮附件、语音的请求级 uuid 由它派生（BRIDGE-STD-1）
-    const progress = createProgressChannel(client, message.message_id);
+    const progress = ENABLE_PROGRESS_UPDATES
+      ? createProgressChannel(client, message.message_id)
+      : { update: null, finish: async () => {} };
     try {
       prompt = dailySession.beforeTurn({ sessionKey, prompt, text, isOwner, chatType: message.chat_type, confirmed: dsConfirmed, queued, merged, route, toolTurn }); // 每日新会话（off 原样返回；排队轮、带确认提示的合并轮不换）
       const runClaude = toolTurn.runClaude; // BRIDGE-PERM-1：audit/strict 收集工具事件、strict 私聊确认；legacy 下就是原函数
@@ -892,7 +902,7 @@ const scheduler = startScheduler({
               diagTurn.private,
               [],
               null,
-              { model: process.env.CODEX_DIAG_MODEL || getRuntimeConfig().model, effort: 'low', turn: diagTurn }
+              { model: process.env.DIAG_MODEL || 'gpt-5.6-sol', effort: 'low', turn: diagTurn }
             ),
           });
         }
